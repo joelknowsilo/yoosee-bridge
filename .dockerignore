@@ -1,0 +1,6 @@
+.git
+__pycache__
+*.pyc
+hls
+snap
+.env

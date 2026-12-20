@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""Yoosee -> HLS bridge, started on demand.
+
+Holds a Yoosee/Gwell cloud P2P session to a camera and re-serves the video as
+low-latency HLS, which any browser can play.
+
+Nothing runs until a browser asks for a camera's playlist. A pipeline is torn
+down again once no HLS request has arrived for IDLE_S seconds, so an idle
+deployment costs nothing but the p2p keepalive.
+"""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import os
+import shutil
+import signal
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from aiohttp import web
+
+from yoosee_cloud.cloud_devices import DeviceListError, devices, fetch_device_list
+from yoosee_cloud.gwell.account import AppKeys
+from yoosee_cloud.gwell.flv import FlvMuxer
+from yoosee_cloud.gwell.iot import is_iot_device
+from yoosee_cloud.gwell.iot_call import IotCall
+from yoosee_cloud.gwell.iot_session import IotSession
+from yoosee_cloud.login import LoginFailed, LoginUnavailable, account_login, load_app_keys
+
+HERE = Path(__file__).parent
+HLS_ROOT = Path(os.environ.get("HLS_ROOT", "/tmp/yoosee-hls"))
+SNAP_ROOT = Path(os.environ.get("SNAP_ROOT", "/tmp/yoosee-snap"))
+
+ACCOUNT = os.environ.get("YOSEE_EMAIL", "")
+PASSWORD = os.environ.get("YOSEE_PASSWORD", "")
+REGION = os.environ.get("YOSEE_REGION", "DE").upper()
+FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
+TOKEN = os.environ.get("BRIDGE_TOKEN", "")
+
+# 1 = sub stream (640x720, cheap), 2 = main (1920x2160)
+STREAM = int(os.environ.get("YOSEE_STREAM", "1"))
+HLS_TIME = os.environ.get("HLS_TIME", "1")
+HLS_LIST = os.environ.get("HLS_LIST", "4")
+# tear a pipeline down after this many seconds without an HLS request
+IDLE_S = float(os.environ.get("IDLE_S", "25"))
+# how long the player waits for the first playlist before giving up (seconds)
+START_TIMEOUT_S = float(os.environ.get("START_TIMEOUT_S", "45"))
+RETRY_S = float(os.environ.get("RETRY_S", "3"))
+MAX_STREAMS = int(os.environ.get("MAX_STREAMS", "4"))
+
+
+def log(msg: str) -> None:
+    print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
+
+
+@dataclass
+class Pipeline:
+    device_id: int
+    name: str
+    dir: Path
+    task: asyncio.Task | None = None
+    proc: asyncio.subprocess.Process | None = None
+    call: IotCall | None = None
+    last_seen: float = field(default_factory=time.monotonic)
+    started_at: float = field(default_factory=time.monotonic)
+    first_segment: float | None = None
+    keyframe: bytes | None = None
+    keyframe_codec: str | None = None
+    error: str | None = None
+    viewers: int = 0
+
+    @property
+    def playlist(self) -> Path:
+        return self.dir / "index.m3u8"
+
+    @property
+    def ready(self) -> bool:
+        return self.playlist.exists()
+
+    @property
+    def running(self) -> bool:
+        return self.task is not None and not self.task.done()
+
+
+class Bridge:
+    def __init__(self) -> None:
+        self.keys: AppKeys = load_app_keys(HERE / "yoosee_cloud" / "app_keys.json")
+        self.session: IotSession | None = None
+        self.session_lock = asyncio.Lock()
+        self.list_lock = asyncio.Lock()
+        self.names: dict[int, str] = {}
+        self.pipelines: dict[int, Pipeline] = {}
+        self.stopping = False
+
+    # ---- cloud ---------------------------------------------------------
+    async def _session(self) -> IotSession:
+        session = self.session
+        if session and session.alive:
+            return session
+        async with self.session_lock:
+            session = self.session
+            if session and session.alive:
+                return session
+            if session:
+                session.close()
+            account = await account_login(self.keys, ACCOUNT, PASSWORD, REGION)
+            session = IotSession(account)
+            await session.start()
+            self.session = session
+            log("cloud session up")
+            return session
+
+    async def refresh(self) -> dict[int, str]:
+        async with self.list_lock:
+            account = await account_login(self.keys, ACCOUNT, PASSWORD, REGION)
+            listed = await fetch_device_list(account, self.keys, ACCOUNT, REGION)
+            found = {}
+            for item in devices(listed):
+                device_id = int(item["devId"])
+                if is_iot_device(device_id):
+                    found[device_id] = str(item.get("remarkName") or item.get("devName") or device_id)
+            self.names.update(found)
+            return found
+
+    # ---- pipelines -----------------------------------------------------
+    async def ensure(self, device_id: int) -> Pipeline:
+        pipe = self.pipelines.get(device_id)
+        if pipe and pipe.running:
+            pipe.last_seen = time.monotonic()
+            return pipe
+        active = sum(p.running for p in self.pipelines.values())
+        if active >= MAX_STREAMS:
+            oldest = min((p for p in self.pipelines.values() if p.running),
+                         key=lambda p: (p.viewers, p.last_seen))
+            log(f"{oldest.device_id}: evicting for {device_id}")
+            await self.stop(oldest.device_id)
+        out = HLS_ROOT / str(device_id)
+        if out.exists():
+            shutil.rmtree(out, ignore_errors=True)
+        out.mkdir(parents=True, exist_ok=True)
+        pipe = Pipeline(device_id, self.names.get(device_id, str(device_id)), out)
+        self.pipelines[device_id] = pipe
+        pipe.task = asyncio.create_task(self._run(pipe))
+        log(f"{device_id}: pipeline start")
+        return pipe
+
+    async def stop(self, device_id: int) -> None:
+        pipe = self.pipelines.pop(device_id, None)
+        if not pipe:
+            return
+        pipe.last_seen = 0
+        if pipe.task:
+            pipe.task.cancel()
+            try:
+                await pipe.task
+            except BaseException:
+                pass
+        log(f"{device_id}: pipeline stop")
+
+    async def _run(self, pipe: Pipeline) -> None:
+        try:
+            session = await self._session()
+            call = pipe.call = IotCall(session, pipe.device_id)
+            call._param = bytes([STREAM]) + bytes(0x16) + bytes.fromhex("db36") + bytes(7)
+            await asyncio.wait_for(call.open(), START_TIMEOUT_S)
+            log(f"{pipe.device_id}: camera answered")
+
+            pipe.proc = await asyncio.create_subprocess_exec(
+                FFMPEG, "-hide_banner", "-loglevel", "error",
+                "-fflags", "nobuffer", "-flags", "low_delay",
+                "-f", "flv", "-i", "pipe:0",
+                "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+                "-profile:v", "main", "-g", "40", "-threads", "1",
+                "-c:a", "aac", "-b:a", "64k", "-ar", "16000",
+                "-f", "hls", "-hls_time", HLS_TIME,
+                "-hls_list_size", HLS_LIST, "-hls_delete_threshold", "2",
+                "-hls_flags", "delete_segments+omit_endlist+independent_segments",
+                "-hls_segment_filename", str(pipe.dir / "%d.ts"),
+                str(pipe.playlist),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await self._pump(pipe)
+        except asyncio.CancelledError:
+            raise
+        except LoginFailed as e:
+            pipe.error = f"login rejected: {e}"
+            log(f"{pipe.device_id}: {pipe.error}")
+        except LoginUnavailable as e:
+            pipe.error = f"cloud unavailable: {e}"
+            log(f"{pipe.device_id}: {pipe.error}")
+        except asyncio.TimeoutError:
+            pipe.error = "camera did not answer"
+            log(f"{pipe.device_id}: {pipe.error}")
+        except Exception as e:
+            pipe.error = f"{type(e).__name__}: {e}"
+            log(f"{pipe.device_id}: {pipe.error}")
+        finally:
+            proc, call = pipe.proc, pipe.call
+            pipe.proc = pipe.call = None
+            if proc and proc.returncode is None:
+                proc.kill()
+                try:
+                    await asyncio.wait_for(proc.wait(), 5)
+                except asyncio.TimeoutError:
+                    pass
+            if call:
+                try:
+                    await call.close()
+                except Exception:
+                    pass
+
+    async def _pump(self, pipe: Pipeline) -> None:
+        assert pipe.call and pipe.proc and pipe.proc.stdin
+        stdin = pipe.proc.stdin
+        mux = FlvMuxer()
+        mux.audio = True
+        last_drain = time.monotonic()
+        try:
+            async for unit in pipe.call.units():
+                if pipe.first_segment is None and pipe.playlist.exists():
+                    pipe.first_segment = time.monotonic()
+                    log(f"{pipe.device_id}: playlist ready")
+                if hasattr(unit, "codec"):
+                    if unit.keyframe:
+                        pipe.keyframe = b"".join(b"\0\0\0\1" + n for n in (mux.params or ())) + unit.data
+                        pipe.keyframe_codec = unit.codec
+                    for data, _key in mux.feed(unit):
+                        stdin.write(data)
+                else:
+                    for frame in unit.frames:
+                        data = mux.feed_audio(unit.pts, frame)
+                        if data:
+                            stdin.write(data)
+                now = time.monotonic()
+                if now - last_drain > 5:
+                    await stdin.drain()
+                    last_drain = now
+                    if pipe.proc.returncode is not None:
+                        raise RuntimeError("ffmpeg exited")
+            await stdin.drain()
+        finally:
+            try:
+                stdin.close()
+            except Exception:
+                pass
+
+    # ---- housekeeping ---------------------------------------------------
+    async def reap(self) -> None:
+        while not self.stopping:
+            await asyncio.sleep(2)
+            now = time.monotonic()
+            for device_id, pipe in list(self.pipelines.items()):
+                if pipe.running and now - pipe.last_seen > IDLE_S:
+                    log(f"{device_id}: idle {int(now - pipe.last_seen)}s")
+                    await self.stop(device_id)
+
+    # ---- http -----------------------------------------------------------
+    def guarded(self, request: web.Request) -> None:
+        if not TOKEN:
+            return
+        supplied = request.cookies.get("bt") or request.query.get("t") or ""
+        bearer = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        if not any(hmac.compare_digest(x, TOKEN) for x in (supplied, bearer) if x):
+            raise web.HTTPUnauthorized(text="token required")
+
+
+def make_app(bridge: Bridge) -> web.Application:
+    app = web.Application()
+    routes = web.RouteTableDef()
+
+    @routes.get("/")
+    async def index(request: web.Request) -> web.StreamResponse:
+        bridge.guarded(request)
+        try:
+            cameras = await bridge.refresh()
+        except Exception as e:
+            raise web.HTTPServiceUnavailable(text=f"device list failed: {e}")
+        cards = []
+        for device_id, name in sorted(cameras.items(), key=lambda kv: kv[1].lower()):
+            pipe = bridge.pipelines.get(device_id)
+            live = " running" if pipe and pipe.running else ""
+            cards.append(
+                f'<a class="card{live}" href="/cam/{device_id}">'
+                f'<div class="thumb" data-id="{device_id}">'
+                f'<img loading="lazy" src="/cam/{device_id}/snapshot.jpg" alt="">'
+                f"</div><span>{name}</span><em>{device_id}</em></a>"
+            )
+        if not cards:
+            cards.append('<p class="empty">No cameras on this account.</p>')
+        page = (HERE / "static" / "index.html").read_text(encoding="utf-8")
+        return web.Response(text=page.replace("{{CARDS}}", "\n".join(cards)),
+                            content_type="text/html")
+
+    @routes.get("/ping")
+    async def ping(request: web.Request) -> web.Response:
+        return web.json_response({
+            "ok": True,
+            "pipelines": {d: {"running": p.running, "ready": p.ready, "error": p.error,
+                              "viewers": p.viewers, "idle_s": round(time.monotonic() - p.last_seen)}
+                          for d, p in bridge.pipelines.items()},
+        })
+
+    @routes.get("/cam/{device_id}")
+    async def player(request: web.Request) -> web.StreamResponse:
+        bridge.guarded(request)
+        device_id = int(request.match_info["device_id"])
+        if device_id not in bridge.names:
+            await bridge.refresh()
+        page = (HERE / "static" / "player.html").read_text(encoding="utf-8")
+        return web.Response(text=page.replace("{{ID}}", str(device_id))
+                                .replace("{{NAME}}", bridge.names.get(device_id, str(device_id)))
+                                .replace("{{TOKEN}}", TOKEN),
+                            content_type="text/html")
+
+    @routes.get("/cam/{device_id}/index.m3u8")
+    async def playlist(request: web.Request) -> web.StreamResponse:
+        bridge.guarded(request)
+        device_id = int(request.match_info["device_id"])
+        pipe = await bridge.ensure(device_id)
+        pipe.last_seen = time.monotonic()
+        if not pipe.ready:
+            if pipe.error and not pipe.running:
+                raise web.HTTPServiceUnavailable(text=pipe.error)
+            raise web.HTTPTemporaryRedirect(location="/cam/%d/wait.m3u8" % device_id)
+        return web.FileResponse(pipe.playlist, headers={
+            "Content-Type": "application/vnd.apple.mpegurl", "Cache-Control": "no-store"})
+
+    @routes.get("/cam/{device_id}/wait.m3u8")
+    async def wait_playlist(request: web.Request) -> web.StreamResponse:
+        """Block until the pipeline has produced a playlist, then answer."""
+        bridge.guarded(request)
+        device_id = int(request.match_info["device_id"])
+        pipe = await bridge.ensure(device_id)
+        deadline = time.monotonic() + START_TIMEOUT_S
+        while time.monotonic() < deadline:
+            pipe.last_seen = time.monotonic()
+            if pipe.ready:
+                return web.FileResponse(pipe.playlist, headers={
+                    "Content-Type": "application/vnd.apple.mpegurl", "Cache-Control": "no-store"})
+            if pipe.error and not pipe.running:
+                raise web.HTTPServiceUnavailable(text=pipe.error)
+            await asyncio.sleep(0.4)
+        raise web.HTTPServiceUnavailable(text="camera did not answer in time")
+
+    @routes.get("/cam/{device_id}/{segment}.ts")
+    async def segment(request: web.Request) -> web.StreamResponse:
+        bridge.guarded(request)
+        device_id = int(request.match_info["device_id"])
+        pipe = bridge.pipelines.get(device_id)
+        if not pipe:
+            raise web.HTTPNotFound(text="stream is not running")
+        pipe.last_seen = time.monotonic()
+        path = pipe.dir / (request.match_info["segment"] + ".ts")
+        if not path.exists():
+            raise web.HTTPNotFound(text="segment gone")
+        return web.FileResponse(path, headers={
+            "Content-Type": "video/mp2t", "Cache-Control": "no-store"})
+
+    @routes.get("/cam/{device_id}/snapshot.jpg")
+    async def snapshot(request: web.Request) -> web.StreamResponse:
+        bridge.guarded(request)
+        device_id = int(request.match_info["device_id"])
+        cached = SNAP_ROOT / f"{device_id}.jpg"
+        if cached.exists() and time.time() - cached.stat().st_mtime < 900:
+            return web.FileResponse(cached, headers={"Content-Type": "image/jpeg"})
+        pipe = bridge.pipelines.get(device_id)
+        if not pipe or not pipe.keyframe or not pipe.keyframe_codec:
+            pipe = await bridge.ensure(device_id)
+            wait_until = time.monotonic() + 20
+            while time.monotonic() < wait_until and not pipe.keyframe:
+                if pipe.error and not pipe.running:
+                    break
+                await asyncio.sleep(0.3)
+            pipe.last_seen = time.monotonic()
+        if not pipe.keyframe:
+            placeholder = (HERE / "static" / "placeholder.svg").read_bytes()
+            return web.Response(body=placeholder, content_type="image/svg+xml")
+        SNAP_ROOT.mkdir(parents=True, exist_ok=True)
+        proc = await asyncio.create_subprocess_exec(
+            FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "hevc",
+            "-i", "pipe:0", "-frames:v", "1", "-vf", "scale=480:-2",
+            "-q:v", "5", "-f", "image2", "-y", str(cached),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL)
+        assert proc.stdin
+        proc.stdin.write(pipe.keyframe)
+        proc.stdin.close()
+        await proc.wait()
+        if not cached.exists():
+            raise web.HTTPServiceUnavailable(text="no snapshot")
+        return web.FileResponse(cached, headers={"Content-Type": "image/jpeg"})
+
+    app.add_routes(routes)
+    app.router.add_static("/static/", HERE / "static")
+    return app
+
+
+async def main() -> None:
+    if not ACCOUNT or not PASSWORD:
+        raise SystemExit("YOSEE_EMAIL / YOSEE_PASSWORD required")
+    bridge = Bridge()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, lambda: setattr(bridge, "stopping", True))
+    try:
+        await bridge.refresh()
+    except Exception as e:
+        log(f"startup device list failed: {type(e).__name__} {e}")
+    reaper = asyncio.create_task(bridge.reap())
+    runner = web.AppRunner(make_app(bridge))
+    await runner.setup()
+    port = int(os.environ.get("PORT", "8080"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    log(f"listening on {port}, region {REGION}, stream {STREAM}, idle {IDLE_S}s")
+    while not bridge.stopping:
+        await asyncio.sleep(1)
+    log("shutting down")
+    for device_id in list(bridge.pipelines):
+        await bridge.stop(device_id)
+    reaper.cancel()
+    await runner.cleanup()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

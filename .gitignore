@@ -1,0 +1,7 @@
+yoosee_cloud/__pycache__/
+__pycache__/
+*.pyc
+hls/
+snap/
+.env
+.venv/
