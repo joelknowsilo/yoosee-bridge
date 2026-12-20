@@ -33,6 +33,7 @@ from yoosee_cloud.login import LoginFailed, LoginUnavailable, account_login, loa
 HERE = Path(__file__).parent
 HLS_ROOT = Path(os.environ.get("HLS_ROOT", "/tmp/yoosee-hls"))
 SNAP_ROOT = Path(os.environ.get("SNAP_ROOT", "/tmp/yoosee-snap"))
+SNAPSHOT_TTL_S = float(os.environ.get("SNAPSHOT_TTL_S", "120"))
 
 ACCOUNT = os.environ.get("YOSEE_EMAIL", "")
 PASSWORD = os.environ.get("YOSEE_PASSWORD", "")
@@ -400,46 +401,48 @@ def make_app(bridge: Bridge) -> web.Application:
         bridge.guarded(request)
         device_id = int(request.match_info["device_id"])
         cached = SNAP_ROOT / f"{device_id}.jpg"
-        if cached.exists() and time.time() - cached.stat().st_mtime < 900:
-            return web.FileResponse(cached, headers={"Content-Type": "image/jpeg"})
+        fresh = cached.exists() and time.time() - cached.stat().st_mtime < SNAPSHOT_TTL_S
         pipe = bridge.pipelines.get(device_id)
-        if not pipe or not pipe.keyframe or not pipe.keyframe_codec:
-            pipe = await bridge.ensure(device_id)
-            wait_until = time.monotonic() + 20
-            while time.monotonic() < wait_until and not pipe.keyframe:
-                if pipe.error and not pipe.running:
-                    break
-                await asyncio.sleep(0.3)
-            pipe.last_seen = time.monotonic()
-        if not pipe.keyframe:
-            placeholder = (HERE / "static" / "placeholder.svg").read_bytes()
-            return web.Response(body=placeholder, content_type="image/svg+xml")
-        if pipe.running:
-            segment = out_dir_of(pipe)
-            if segment is not None:
-                SNAP_ROOT.mkdir(parents=True, exist_ok=True)
-                grab = await asyncio.create_subprocess_exec(
-                    FFMPEG, "-hide_banner", "-loglevel", "error",
-                    "-i", str(segment), "-frames:v", "1", "-vf", "scale=480:-2",
-                    "-q:v", "5", "-f", "image2", "-y", str(cached),
-                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-                await grab.wait()
-                if cached.exists():
-                    return web.FileResponse(cached, headers={"Content-Type": "image/jpeg"})
+        if fresh and (pipe is None or pipe.running):
+            return web.FileResponse(cached, headers={"Content-Type": "image/jpeg"})
+
+        pipe = await bridge.ensure(device_id)
         SNAP_ROOT.mkdir(parents=True, exist_ok=True)
-        proc = await asyncio.create_subprocess_exec(
-            FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "hevc",
-            "-i", "pipe:0", "-frames:v", "1", "-vf", "scale=480:-2",
-            "-q:v", "5", "-f", "image2", "-y", str(cached),
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL)
-        assert proc.stdin
-        proc.stdin.write(pipe.keyframe)
-        proc.stdin.close()
-        await proc.wait()
-        if not cached.exists():
-            raise web.HTTPServiceUnavailable(text="no snapshot")
-        return web.FileResponse(cached, headers={"Content-Type": "image/jpeg"})
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            pipe.last_seen = time.monotonic()
+            source = None
+            if pipe.running:
+                segment = out_dir_of(pipe)
+                if segment is not None:
+                    args = [FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(segment)]
+                    source = "segment"
+                elif pipe.keyframe:
+                    args = [FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "hevc",
+                            "-i", "pipe:0"]
+                    source = "keyframe"
+            elif pipe.keyframe:
+                continue
+            if source is None and not pipe.running and (pipe.error or pipe.task is None):
+                break
+            if source:
+                grab = await asyncio.create_subprocess_exec(
+                    *args, "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5",
+                    "-f", "image2", "-y", str(cached),
+                    stdin=asyncio.subprocess.PIPE if source == "keyframe" else asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                if source == "keyframe" and grab.stdin:
+                    grab.stdin.write(pipe.keyframe)
+                    grab.stdin.close()
+                await grab.wait()
+                if cached.exists() and grab.returncode == 0:
+                    os.utime(cached)
+                    return web.FileResponse(cached, headers={"Content-Type": "image/jpeg"})
+            await asyncio.sleep(0.5)
+        if cached.exists():
+            return web.FileResponse(cached, headers={"Content-Type": "image/jpeg"})
+        placeholder = (HERE / "static" / "placeholder.svg").read_bytes()
+        return web.Response(body=placeholder, content_type="image/svg+xml")
 
     app.add_routes(routes)
     app.router.add_static("/static/", HERE / "static")
