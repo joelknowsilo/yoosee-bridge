@@ -87,9 +87,9 @@ class Pipeline:
 
 
 def out_dir_of(pipe: "Pipeline") -> Path | None:
-    """Newest segment ffmpeg wrote for this pipeline, if any."""
+    """Newest segment that is no longer being written."""
     segs = sorted(pipe.dir.glob("*.ts"), key=lambda f: f.stat().st_mtime, reverse=True)
-    return segs[0] if segs else None
+    return segs[1] if len(segs) > 1 else None
 
 
 class Bridge:
@@ -426,6 +426,10 @@ def make_app(bridge: Bridge) -> web.Application:
             if source is None and not pipe.running and (pipe.error or pipe.task is None):
                 break
             if source:
+                staged = cached.with_suffix(".src.ts")
+                if source == "segment":
+                    await asyncio.to_thread(shutil.copyfile, args[-1], staged)
+                    args = args[:-1] + [str(staged)]
                 grab = await asyncio.create_subprocess_exec(
                     *args, "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5",
                     "-f", "image2", "-y", str(cached),
@@ -435,7 +439,8 @@ def make_app(bridge: Bridge) -> web.Application:
                     grab.stdin.write(pipe.keyframe)
                     grab.stdin.close()
                 await grab.wait()
-                if cached.exists() and grab.returncode == 0:
+                staged.unlink(missing_ok=True)
+                if cached.exists() and grab.returncode == 0 and cached.stat().st_size > 6000:
                     os.utime(cached)
                     return web.FileResponse(cached, headers={"Content-Type": "image/jpeg"})
             await asyncio.sleep(0.5)
