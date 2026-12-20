@@ -170,10 +170,10 @@ class Bridge:
             pipe.proc = await asyncio.create_subprocess_exec(
                 FFMPEG, "-hide_banner", "-loglevel", "error",
                 "-fflags", "nobuffer", "-flags", "low_delay",
-                "-f", "flv", "-i", "pipe:0",
+                "-f", "hevc", "-i", "pipe:0",
                 "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
                 "-profile:v", "main", "-g", "40", "-threads", "1",
-                "-c:a", "aac", "-b:a", "64k", "-ar", "16000",
+                "-an",
                 "-f", "hls", "-hls_time", HLS_TIME,
                 "-hls_list_size", HLS_LIST, "-hls_delete_threshold", "2",
                 "-hls_flags", "delete_segments+omit_endlist+independent_segments",
@@ -228,30 +228,35 @@ class Bridge:
         assert pipe.call and pipe.proc and pipe.proc.stdin
         stdin = pipe.proc.stdin
         mux = FlvMuxer()
-        mux.audio = True
         last_drain = time.monotonic()
         seen = 0
+        started = False
+        params: tuple[bytes, ...] = ()
         try:
             async for unit in pipe.call.units():
                 seen += 1
                 if seen == 1:
                     log(f"{pipe.device_id}: first unit {type(unit).__name__}")
-                elif seen % 50 == 0:
+                elif seen % 100 == 0:
                     log(f"{pipe.device_id}: {seen} units")
                 if pipe.first_segment is None and pipe.playlist.exists():
                     pipe.first_segment = time.monotonic()
                     log(f"{pipe.device_id}: playlist ready")
-                if hasattr(unit, "codec"):
-                    if unit.keyframe:
-                        pipe.keyframe = b"".join(b"\0\0\0\1" + n for n in (mux.params or ())) + unit.data
+                if not hasattr(unit, "codec"):
+                    continue
+                nal_params, body = mux._split(unit)
+                if pipe.keyframe is None or (unit.keyframe and nal_params and nal_params != params):
+                    if nal_params:
+                        params = nal_params
+                        pipe.keyframe = b"".join(b"\0\0\0\1" + n for n in params) + unit.data
                         pipe.keyframe_codec = unit.codec
-                    for data, _key in mux.feed(unit):
-                        stdin.write(data)
-                else:
-                    for frame in unit.frames:
-                        data = mux.feed_audio(unit.pts, frame)
-                        if data:
-                            stdin.write(data)
+                if not started:
+                    if not (unit.keyframe and params):
+                        continue
+                    started = True
+                    log(f"{pipe.device_id}: writing keyframe")
+                frame = b"".join(b"\0\0\0\1" + n for n in nal_params) + body if nal_params else unit.data
+                stdin.write(frame)
                 now = time.monotonic()
                 if now - last_drain > 5:
                     await stdin.drain()
