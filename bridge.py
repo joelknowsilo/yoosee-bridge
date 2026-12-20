@@ -289,8 +289,16 @@ class Bridge:
             raise web.HTTPUnauthorized(text="token required")
 
 
+@web.middleware
+async def remember_token(request: web.Request, handler):
+    response = await handler(request)
+    if TOKEN and request.query.get("t") == TOKEN:
+        response.set_cookie("bt", TOKEN, path="/", httponly=True, samesite="Lax", max_age=86400)
+    return response
+
+
 def make_app(bridge: Bridge) -> web.Application:
-    app = web.Application()
+    app = web.Application(middlewares=[remember_token])
     routes = web.RouteTableDef()
 
     @routes.get("/")
@@ -346,7 +354,9 @@ def make_app(bridge: Bridge) -> web.Application:
         if not pipe.ready:
             if pipe.error and not pipe.running:
                 raise web.HTTPServiceUnavailable(text=pipe.error)
-            raise web.HTTPTemporaryRedirect(location="/cam/%d/wait.m3u8" % device_id)
+            token = request.query.get("t")
+            raise web.HTTPTemporaryRedirect(
+                location="/cam/%d/wait.m3u8%s" % (device_id, "?t=" + token if token else ""))
         return web.FileResponse(pipe.playlist, headers={
             "Content-Type": "application/vnd.apple.mpegurl", "Cache-Control": "no-store"})
 
