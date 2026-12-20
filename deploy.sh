@@ -11,10 +11,10 @@ PORT="${PORT:-8080}"
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m!!\033[0m %s\n' "$*" >&2; exit 1; }
 
-if [ -z "${YOSEE_EMAIL:-}" ]; then read -rp "Yoosee e-mail: " YOSEE_EMAIL; fi
-if [ -z "${YOSEE_PASSWORD:-}" ]; then read -rsp "Yoosee password: " YOSEE_PASSWORD; echo; fi
-[ -n "$YOSEE_EMAIL" ] || die "e-mail required"
-[ -n "$YOSEE_PASSWORD" ] || die "password required"
+if [ -z "${YOSEE_EMAIL:-}" ] && [ -t 0 ]; then read -rp "Yoosee e-mail: " YOSEE_EMAIL; fi
+if [ -z "${YOSEE_PASSWORD:-}" ] && [ -t 0 ]; then read -rsp "Yoosee password: " YOSEE_PASSWORD; echo; fi
+[ -n "$YOSEE_EMAIL" ] || die "YOSEE_EMAIL not set (and no terminal to prompt)"
+[ -n "$YOSEE_PASSWORD" ] || die "YOSEE_PASSWORD not set (and no terminal to prompt)"
 
 say "checking prerequisites"
 command -v git >/dev/null || die "git missing"
