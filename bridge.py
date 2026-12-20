@@ -419,7 +419,7 @@ def make_app(bridge: Bridge) -> web.Application:
             if segment is not None:
                 SNAP_ROOT.mkdir(parents=True, exist_ok=True)
                 grab = await asyncio.create_subprocess_exec(
-                    FFMPEG, "-hide_banner", "-loglevel", "error", "-sseof", "-0.5",
+                    FFMPEG, "-hide_banner", "-loglevel", "error",
                     "-i", str(segment), "-frames:v", "1", "-vf", "scale=480:-2",
                     "-q:v", "5", "-f", "image2", "-y", str(cached),
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
