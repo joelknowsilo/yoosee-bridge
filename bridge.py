@@ -183,7 +183,11 @@ class Bridge:
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
-            await self._pump(pipe)
+            err = asyncio.create_task(self._drain_err(pipe))
+            try:
+                await self._pump(pipe)
+            finally:
+                err.cancel()
         except asyncio.CancelledError:
             raise
         except LoginFailed as e:
@@ -212,6 +216,13 @@ class Bridge:
                     await call.close()
                 except Exception:
                     pass
+
+    async def _drain_err(self, pipe: Pipeline) -> None:
+        assert pipe.proc and pipe.proc.stderr
+        async for line in pipe.proc.stderr:
+            text = line.decode(errors="replace").strip()
+            if text:
+                log(f"{pipe.device_id} ffmpeg: {text[:200]}")
 
     async def _pump(self, pipe: Pipeline) -> None:
         assert pipe.call and pipe.proc and pipe.proc.stdin
