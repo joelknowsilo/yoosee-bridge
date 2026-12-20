@@ -86,7 +86,7 @@ class Pipeline:
 
 class Bridge:
     def __init__(self) -> None:
-        self.keys: AppKeys = load_app_keys(HERE / "yoosee_cloud" / "app_keys.json")
+        self.keys: AppKeys = load_app_keys(path=HERE / "yoosee_cloud" / "app_keys.json")
         self.session: IotSession | None = None
         self.session_lock = asyncio.Lock()
         self.list_lock = asyncio.Lock()
