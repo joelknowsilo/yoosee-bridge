@@ -230,8 +230,14 @@ class Bridge:
         mux = FlvMuxer()
         mux.audio = True
         last_drain = time.monotonic()
+        seen = 0
         try:
             async for unit in pipe.call.units():
+                seen += 1
+                if seen == 1:
+                    log(f"{pipe.device_id}: first unit {type(unit).__name__}")
+                elif seen % 50 == 0:
+                    log(f"{pipe.device_id}: {seen} units")
                 if pipe.first_segment is None and pipe.playlist.exists():
                     pipe.first_segment = time.monotonic()
                     log(f"{pipe.device_id}: playlist ready")
