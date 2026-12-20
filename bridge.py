@@ -24,6 +24,7 @@ from aiohttp import web
 from yoosee_cloud.cloud_devices import DeviceListError, devices, fetch_device_list
 from yoosee_cloud.gwell.account import AppKeys
 from yoosee_cloud.gwell.flv import FlvMuxer
+from yoosee_cloud.gwell.fmp4 import split_nals
 from yoosee_cloud.gwell.iot import is_iot_device
 from yoosee_cloud.gwell.iot_call import IotCall
 from yoosee_cloud.gwell.iot_session import IotSession
@@ -244,19 +245,17 @@ class Bridge:
                     log(f"{pipe.device_id}: playlist ready")
                 if not hasattr(unit, "codec"):
                     continue
-                nal_params, body = mux._split(unit)
-                if pipe.keyframe is None or (unit.keyframe and nal_params and nal_params != params):
-                    if nal_params:
-                        params = nal_params
-                        pipe.keyframe = b"".join(b"\0\0\0\1" + n for n in params) + unit.data
-                        pipe.keyframe_codec = unit.codec
+                nals = split_nals(unit.data)
                 if not started:
-                    if not (unit.keyframe and params):
+                    if not unit.keyframe:
                         continue
                     started = True
-                    log(f"{pipe.device_id}: writing keyframe")
-                frame = b"".join(b"\0\0\0\1" + n for n in nal_params) + body if nal_params else unit.data
-                stdin.write(frame)
+                    pipe.keyframe = b"".join(b"\0\0\0\1" + n for n in nals)
+                    pipe.keyframe_codec = unit.codec
+                    log(f"{pipe.device_id}: writing keyframe ({len(nals)} NALs)")
+                else:
+                    pipe.keyframe = b"".join(b"\0\0\0\1" + n for n in nals)
+                stdin.write(b"".join(b"\0\0\0\1" + n for n in nals))
                 now = time.monotonic()
                 if now - last_drain > 5:
                     await stdin.drain()
