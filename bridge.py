@@ -49,7 +49,7 @@ IDLE_S = float(os.environ.get("IDLE_S", "25"))
 # how long the player waits for the first playlist before giving up (seconds)
 START_TIMEOUT_S = float(os.environ.get("START_TIMEOUT_S", "45"))
 RETRY_S = float(os.environ.get("RETRY_S", "3"))
-MAX_STREAMS = int(os.environ.get("MAX_STREAMS", "4"))
+MAX_STREAMS = int(os.environ.get("MAX_STREAMS", "8"))
 
 
 def log(msg: str) -> None:
@@ -83,6 +83,12 @@ class Pipeline:
     @property
     def running(self) -> bool:
         return self.task is not None and not self.task.done()
+
+
+def out_dir_of(pipe: "Pipeline") -> Path | None:
+    """Newest segment ffmpeg wrote for this pipeline, if any."""
+    segs = sorted(pipe.dir.glob("*.ts"), key=lambda f: f.stat().st_mtime, reverse=True)
+    return segs[0] if segs else None
 
 
 class Bridge:
@@ -308,21 +314,19 @@ def make_app(bridge: Bridge) -> web.Application:
             cameras = await bridge.refresh()
         except Exception as e:
             raise web.HTTPServiceUnavailable(text=f"device list failed: {e}")
-        cards = []
+        tiles = []
         for device_id, name in sorted(cameras.items(), key=lambda kv: kv[1].lower()):
-            pipe = bridge.pipelines.get(device_id)
-            live = " running" if pipe and pipe.running else ""
-            cards.append(
-                f'<a class="card{live}" href="/cam/{device_id}">'
-                f'<div class="thumb" data-id="{device_id}">'
-                f'<img loading="lazy" src="/cam/{device_id}/snapshot.jpg" alt="">'
-                f"</div><span>{name}</span><em>{device_id}</em></a>"
+            tiles.append(
+                f'<figure class="tile" data-id="{device_id}">'
+                f'<video muted autoplay playsinline></video>'
+                f'<figcaption><b>{name}</b><i class="state">idle</i></figcaption>'
+                f"</figure>"
             )
-        if not cards:
-            cards.append('<p class="empty">No cameras on this account.</p>')
+        if not tiles:
+            tiles.append('<p class="empty">No cameras on this account.</p>')
         page = (HERE / "static" / "index.html").read_text(encoding="utf-8")
-        return web.Response(text=page.replace("{{CARDS}}", "\n".join(cards)),
-                            content_type="text/html")
+        return web.Response(text=page.replace("{{TILES}}", "\n".join(tiles))
+                                .replace("{{TOKEN}}", TOKEN), content_type="text/html")
 
     @routes.get("/ping")
     async def ping(request: web.Request) -> web.Response:
@@ -410,6 +414,18 @@ def make_app(bridge: Bridge) -> web.Application:
         if not pipe.keyframe:
             placeholder = (HERE / "static" / "placeholder.svg").read_bytes()
             return web.Response(body=placeholder, content_type="image/svg+xml")
+        if pipe.running:
+            segment = out_dir_of(pipe)
+            if segment is not None:
+                SNAP_ROOT.mkdir(parents=True, exist_ok=True)
+                grab = await asyncio.create_subprocess_exec(
+                    FFMPEG, "-hide_banner", "-loglevel", "error", "-sseof", "-0.5",
+                    "-i", str(segment), "-frames:v", "1", "-vf", "scale=480:-2",
+                    "-q:v", "5", "-f", "image2", "-y", str(cached),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                await grab.wait()
+                if cached.exists():
+                    return web.FileResponse(cached, headers={"Content-Type": "image/jpeg"})
         SNAP_ROOT.mkdir(parents=True, exist_ok=True)
         proc = await asyncio.create_subprocess_exec(
             FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "hevc",
