@@ -74,6 +74,9 @@ function play(tile) {
       highBufferWatchdogPeriod: 2, nudgeMaxRetry: 8,
       manifestLoadingTimeOut: 45000, manifestLoadingMaxRetry: 0,
       fragLoadingTimeOut: 20000,
+      // a tile this size does not need the top rung; let ABR settle quickly
+      capLevelToPlayerSize: true, startLevel: -1,
+      abrEwmaDefaultEstimate: 500000,
     });
     hls.on(Hls.Events.MANIFEST_PARSED, () => { arm(30000); v.play().catch(() => {}); });
     hls.on(Hls.Events.FRAG_BUFFERED, () => { arm(30000); tries = 0; });

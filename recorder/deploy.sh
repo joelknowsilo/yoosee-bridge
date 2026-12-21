@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Deploy the archive recorder as a user service. Idempotent.
+#
+#   bash recorder/deploy.sh                       # on the server, from a clone
+#   BRIDGE_SRC=~/yoosee-bridge/app bash deploy.sh # copy .env from the bridge
+#
+# Needed once per host, before the service can start:
+#   loginctl enable-linger "$USER"   # so the unit survives logout
+set -euo pipefail
+
+APP_DIR="${APP_DIR:-$HOME/yoosee-recorder/app}"
+SRC="${SRC:-$(cd "$(dirname "$0")" && pwd)}"
+RUNTIME="${RUNTIME:-$HOME/yoosee-bridge/.rt}"     # portable python + ffmpeg from the bridge box
+BRIDGE_SRC="${BRIDGE_SRC:-$HOME/yoosee-bridge/app}"
+SERVICE=yoosee-recorder
+PORT="${PORT:-47184}"
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+die() { printf '\033[1;31m!!\033[0m %s\n' "$*" >&2; exit 1; }
+
+[ -f "$SRC/recorder.py" ] || die "run this from the recorder/ directory"
+mkdir -p "$(dirname "$APP_DIR")"
+
+say "syncing code to $APP_DIR"
+mkdir -p "$APP_DIR"
+rsync -a --delete --exclude .venv --exclude .env --exclude __pycache__ "$SRC/" "$APP_DIR/"
+
+# ---- runtime ------------------------------------------------------------
+PY="$RUNTIME/python/bin/python3"
+FF="$RUNTIME/ffmpeg"
+PROBE="$RUNTIME/ffprobe"
+[ -x "$PY" ] || PY="$(command -v python3.12 || command -v python3)"
+[ -x "$FF" ] || FF="$(command -v ffmpeg)"
+[ -x "$PROBE" ] || PROBE="$(command -v ffprobe)"
+[ -x "$FF" ] && [ -x "$PROBE" ] || die "ffmpeg/ffprobe not found (set RUNTIME to a dir with them)"
+
+say "python venv"
+[ -x "$APP_DIR/.venv/bin/python" ] || "$PY" -m venv "$APP_DIR/.venv"
+"$APP_DIR/.venv/bin/pip" install --quiet --upgrade pip
+"$APP_DIR/.venv/bin/pip" install --quiet -r "$APP_DIR/requirements.txt"
+
+# ---- config -------------------------------------------------------------
+if [ ! -f "$APP_DIR/.env" ]; then
+  [ -f "$BRIDGE_SRC/.env" ] || die "no .env here and none to copy from $BRIDGE_SRC/.env"
+  say "copying credentials and token from the bridge"
+  # only the shared bits; the recorder has its own port and roots
+  grep -E '^(YOSEE_EMAIL|YOSEE_PASSWORD|YOSEE_REGION|BRIDGE_TOKEN)=' "$BRIDGE_SRC/.env" > "$APP_DIR/.env"
+  cat >> "$APP_DIR/.env" <<ENV
+PORT=$PORT
+YOSEE_STREAM=1
+ARCHIVE_ROOT=$HOME/.local/share/yoosee-recorder/archive
+STAGE_ROOT=$HOME/.local/share/yoosee-recorder/stage
+CACHE_ROOT=$HOME/.local/share/yoosee-recorder/cache
+RETENTION_DAYS=30
+MAX_GB=20
+MIN_FREE_GB=5
+RECORD_FPS=1
+RECORD_CRF=55
+ENV
+fi
+chmod 600 "$APP_DIR/.env"
+
+cat > "$APP_DIR/run.sh" <<RUN
+#!/bin/bash
+set -a
+. "$APP_DIR/.env"
+set +a
+export FFMPEG=$FF FFPROBE=$PROBE
+exec "$APP_DIR/.venv/bin/python" "$APP_DIR/recorder.py" >> "$HOME/yoosee-recorder/recorder.log" 2>&1
+RUN
+chmod +x "$APP_DIR/run.sh"
+
+# ---- unit ---------------------------------------------------------------
+say "installing user unit"
+mkdir -p "$HOME/.config/systemd/user"
+cat > "$HOME/.config/systemd/user/$SERVICE.service" <<UNIT
+[Unit]
+Description=Yoosee 30-day archive recorder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$APP_DIR
+ExecStart=$APP_DIR/run.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+UNIT
+systemctl --user daemon-reload
+systemctl --user enable --now $SERVICE
+
+say "waiting for health"
+for _ in $(seq 1 40); do
+  curl -fsS "http://127.0.0.1:$PORT/ping" >/dev/null 2>&1 && break
+  sleep 1
+done
+curl -fsS "http://127.0.0.1:$PORT/ping" >/dev/null 2>&1 || die "did not come up; journalctl --user -u $SERVICE -n 40"
+
+echo
+echo "  token  : $(grep '^BRIDGE_TOKEN=' "$APP_DIR/.env" | cut -d= -f2-)"
+echo "  logs   : journalctl --user -fu $SERVICE; tail -f $HOME/yoosee-recorder/recorder.log"
+echo "  open   : http://127.0.0.1:$PORT/archive?t=<token>"

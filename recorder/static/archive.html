@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Archive</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d10; --fg:#e6e9ef; --dim:#8b95a5; --line:#20262e; --accent:#4c9aff; --warn:#f0b95a; --bad:#f0605a; }
+  * { box-sizing:border-box; }
+  html,body { height:100%; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; display:flex; flex-direction:column; }
+  header { display:flex; align-items:center; gap:12px; padding:10px 16px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  header a { color:var(--dim); text-decoration:none; font-size:13px; }
+  header a:hover { color:var(--fg); }
+  h1 { margin:0; font-size:15px; font-weight:600; }
+  header .spacer { flex:1; }
+  select, button { font:inherit; font-size:13px; color:var(--fg); background:#141920; border:1px solid var(--line); border-radius:7px; padding:6px 9px; }
+  button { cursor:pointer; }
+  button:hover:not(:disabled) { background:#1c232c; }
+  button:disabled { opacity:.45; cursor:default; }
+  main { flex:1; display:grid; grid-template-columns:230px 1fr; min-height:0; }
+  aside { border-right:1px solid var(--line); overflow:auto; padding:10px; }
+  aside h2 { margin:0 0 8px; font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); font-weight:600; }
+  .hours { display:grid; grid-template-columns:repeat(4,1fr); gap:5px; margin-bottom:18px; }
+  .hours button { padding:5px 0; font-variant-numeric:tabular-nums; }
+  .hours button.has { border-color:#2c3a4c; }
+  .hours button.sel { background:var(--accent); border-color:var(--accent); color:#04101f; font-weight:600; }
+  .hours button:disabled { opacity:.25; }
+  .dl { display:block; padding:6px 8px; margin-bottom:5px; color:var(--dim); text-decoration:none; font-size:12px; border:1px solid var(--line); border-radius:7px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .dl:hover { color:var(--fg); border-color:#2c3a4c; }
+  section { display:flex; flex-direction:column; min-height:0; background:#000; }
+  .stage { flex:1; position:relative; display:grid; place-items:center; min-height:0; }
+  video { width:100%; height:100%; object-fit:contain; background:#000; }
+  .hint { position:absolute; inset:0; display:grid; place-items:center; text-align:center; color:var(--dim); padding:24px; font-size:13px; }
+  .hint[hidden] { display:none; }
+  .bar { padding:9px 12px; border-top:1px solid var(--line); background:var(--bg); display:flex; align-items:center; gap:10px; }
+  .tl { flex:1; position:relative; height:26px; cursor:pointer; }
+  .tl .track { position:absolute; left:0; right:0; top:11px; height:4px; background:#1a2129; border-radius:2px; }
+  .tl .fill { position:absolute; left:0; top:11px; height:4px; background:#2c3a4c; border-radius:2px; }
+  .tl .mark { position:absolute; top:6px; width:2px; height:14px; background:#38506a; }
+  .tl .mark.seg { background:var(--accent); }
+  .tl .head { position:absolute; top:3px; width:2px; height:20px; background:var(--fg); box-shadow:0 0 0 1px #000; }
+  .clock { font-variant-numeric:tabular-nums; font-size:12px; color:var(--dim); min-width:96px; text-align:right; }
+  .status { font-size:12px; color:var(--dim); }
+  .status.bad { color:var(--bad); }
+  .empty { padding:24px; color:var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Archive</h1>
+  <a id="live" href="#" hidden>live view ↗</a>
+  <span class="spacer"></span>
+  <select id="cam" aria-label="Camera"></select>
+  <select id="day" aria-label="Day"></select>
+  <span class="status" id="status"></span>
+</header>
+<main>
+  <aside>
+    <h2>Hours</h2>
+    <div class="hours" id="hours"></div>
+    <h2>Downloads</h2>
+    <div id="dl"><span class="empty">Pick an hour.</span></div>
+  </aside>
+  <section>
+    <div class="stage">
+      <video id="v" controls playsinline preload="metadata"></video>
+      <div class="hint" id="hint">Pick a camera, day and hour.</div>
+    </div>
+    <div class="bar">
+      <button id="play" disabled>Play</button>
+      <div class="tl" id="tl"><div class="track"></div><div class="fill" id="fill"></div><div class="head" id="head"></div></div>
+      <span class="clock" id="clock">--:--:--</span>
+    </div>
+  </section>
+</main>
+<script>
+const TOKEN = "{{TOKEN}}", BRIDGE = "{{BRIDGE}}", CAMNAMES = {};
+const q = s => TOKEN ? s + (s.includes("?") ? "&" : "?") + "t=" + encodeURIComponent(TOKEN) : s;
+const $ = id => document.getElementById(id);
+const camEl = $("cam"), dayEl = $("day"), hoursEl = $("hours"), dlEl = $("dl"), v = $("v"), hint = $("hint");
+const tl = $("tl"), fill = $("fill"), head = $("head"), clock = $("clock"), playBtn = $("play"), statusEl = $("status");
+
+let hour = null, items = [], idx = -1, timer = null, seeking = false;
+
+if (BRIDGE) { $("live").href = BRIDGE; $("live").hidden = false; }
+document.addEventListener("keydown", e => { if (e.key === " " && e.target === document.body) { e.preventDefault(); toggle(); } });
+
+function fmt(t) { return new Date(t * 1000).toTimeString().slice(0, 8); }
+function setStatus(s, bad) { statusEl.textContent = s || ""; statusEl.className = "status" + (bad ? " bad" : ""); }
+
+async function boot() {
+  const r = await fetch(q("/archive/api/days"));
+  if (r.status === 401) { setStatus("token required", true); return; }
+  const data = await r.json();
+  camEl.innerHTML = "";
+  for (const [id, name] of Object.entries(data.cams)) {
+    const o = document.createElement("option");
+    o.value = id; o.textContent = name; camEl.append(o);
+  }
+  camEl.dataset.days = JSON.stringify(data.days);
+  fillDays();
+}
+
+function fillDays() {
+  const days = JSON.parse(camEl.dataset.days || "{}")[camEl.value] || [];
+  dayEl.innerHTML = "";
+  if (!days.length) {
+    const o = document.createElement("option"); o.textContent = "no recordings"; o.disabled = true; dayEl.append(o);
+    hoursEl.innerHTML = ""; dlEl.innerHTML = '<span class="empty">Nothing recorded yet.</span>'; return;
+  }
+  for (const d of days) { const o = document.createElement("option"); o.value = d; o.textContent = d; dayEl.append(o); }
+  loadHours();
+}
+
+async function loadHours() {
+  stop();
+  hoursEl.innerHTML = ""; dlEl.innerHTML = '<span class="empty">Pick an hour.</span>';
+  const r = await fetch(q(`/archive/api/hours?cam=${encodeURIComponent(camEl.value)}&day=${dayEl.value}`));
+  if (!r.ok) return;
+  const { hours } = await r.json();
+  const have = new Map(hours.map(h => [h.hour, h]));
+  for (let h = 0; h < 24; h++) {
+    const b = document.createElement("button");
+    b.textContent = String(h).padStart(2, "0");
+    const info = have.get(h);
+    b.disabled = !info;
+    if (info) { b.classList.add("has"); b.title = `${info.segments} segments, ${(info.bytes / 1e6).toFixed(1)} MB`; b.onclick = () => openHour(h, b); }
+    hoursEl.append(b);
+  }
+}
+
+async function openHour(h, btn) {
+  stop();
+  for (const b of hoursEl.children) b.classList.remove("sel");
+  btn.classList.add("sel");
+  hour = h;
+  const r = await fetch(q(`/archive/api/hour?cam=${encodeURIComponent(camEl.value)}&date=${dayEl.value}&hour=${h}`));
+  const data = await r.json();
+  items = data.items; idx = -1;
+  dlEl.innerHTML = "";
+  for (const it of items) {
+    const a = document.createElement("a");
+    a.className = "dl"; a.href = q(it.url); a.download = it.name; a.textContent = fmt(it.at) + "  " + it.name;
+    dlEl.append(a);
+  }
+  tl.querySelectorAll(".mark").forEach(m => m.remove());
+  const base = items.length ? items[0].at : 0;
+  for (const it of items) {
+    const m = document.createElement("div");
+    m.className = "mark seg"; m.style.left = ((it.at - base) / 3600 * 100) + "%";
+    tl.append(m);
+  }
+  playBtn.disabled = false;
+  hint.hidden = true;
+  setStatus(`${items.length} segments`);
+  play(0);
+}
+
+function play(i) {
+  if (!items.length) return;
+  idx = Math.max(0, Math.min(i, items.length - 1));
+  v.src = q(items[idx].url);
+  v.play().catch(() => {});
+  playBtn.textContent = "Pause";
+  clearInterval(timer);
+  timer = setInterval(tick, 500);
+}
+
+function stop() { clearInterval(timer); timer = null; v.pause(); v.removeAttribute("src"); v.load(); playBtn.disabled = true; playBtn.textContent = "Play"; }
+
+function toggle() { if (v.paused) v.play().catch(() => {}); else v.pause(); }
+
+v.addEventListener("play", () => { playBtn.textContent = "Pause"; });
+v.addEventListener("pause", () => { playBtn.textContent = "Play"; });
+v.addEventListener("ended", () => { if (idx + 1 < items.length) play(idx + 1); else { clearInterval(timer); setStatus("end of hour"); } });
+
+function tick() {
+  if (!items.length) return;
+  const base = items[0].at, cur = items[idx] ? items[idx].at : base;
+  const t = cur + (v.currentTime || 0);
+  const pos = Math.max(0, Math.min(1, (t - base) / 3600));
+  fill.style.width = (pos * 100) + "%"; head.style.left = (pos * 100) + "%";
+  clock.textContent = fmt(t);
+  if (v.currentTime > v.duration - 0.4 && idx + 1 < items.length) play(idx + 1);
+}
+
+tl.addEventListener("click", e => {
+  if (!items.length) return;
+  const rect = tl.getBoundingClientRect();
+  const target = items[0].at + (e.clientX - rect.left) / rect.width * 3600;
+  let i = items.findIndex((it, n) => target >= it.at && (n + 1 === items.length || target < items[n + 1].at));
+  if (i < 0) i = 0;
+  play(i);
+  v.addEventListener("loadedmetadata", () => { v.currentTime = Math.max(0, Math.min(v.duration || 0, target - items[i].at)); }, { once: true });
+});
+
+playBtn.onclick = toggle;
+camEl.onchange = fillDays;
+dayEl.onchange = loadHours;
+boot();
+</script>
+</body>
+</html>

@@ -1,0 +1,140 @@
+# Viewer spec — live and archive
+
+For the agent building the browser viewer. Read whole before coding.
+
+Service base URL: `http://37.187.120.115:47184` (note the port — this is the
+recorder, not the old live bridge on 47183).
+
+Token: `<token>`. Send it as `?t=<token>` or
+`Authorization: Bearer <token>`. Any request with a valid `?t=` also sets a
+`bt` cookie (24 h, httpOnly) that authorises the rest of the page's requests,
+so load the page once with `?t=` and relative URLs then just work.
+
+Camera ids: `6030238808` (Terrace), `6483658715` (Reception), and the pseudo
+camera `combined` (both side by side) — `combined` exists for *archive only*.
+
+---
+
+## 1. Live
+
+Live is HLS with an adaptive ladder. Two renditions exist: rung `0` (640 px,
+800k) and rung `1` (400 px, 350k). hls.js picks the rung and steps down when
+throughput falls.
+
+```
+GET /cam/{id}/index.m3u8                  master playlist, lists the rungs
+GET /cam/{id}/{rung}/index.m3u8           one rendition's playlist, 1 s segments
+GET /cam/{id}/{rung}/{n}.ts               media segment
+```
+
+The `{rung}` path component is required — the rendition playlists are relative
+to their own directory, so hls.js resolves segments correctly without rewriting.
+
+Nothing needs to be started. Live is always warm because the same encode is
+being written to the archive; there is no cold-start spinner and no second
+session. If recording is restarting, the master answers `503` with
+`live rendition not ready` — retry with backoff.
+
+Player settings that matter (they are not optional, they are what keeps the
+picture at the live edge):
+
+```js
+const hls = new Hls({
+  lowLatencyMode: true, liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 6,
+  maxBufferLength: 4, backBufferLength: 4,
+  maxLiveSyncPlaybackRate: 1.4,      // close small gaps by playing faster
+  highBufferWatchdogPeriod: 2, nudgeMaxRetry: 8,
+  capLevelToPlayerSize: true,        // never fetch a rung bigger than the tile
+  startLevel: -1,                    // begin at a measured-safe rung
+  manifestLoadingTimeOut: 45000, manifestLoadingMaxRetry: 0, fragLoadingTimeOut: 20000,
+});
+```
+
+Rules:
+
+1. **The stream re-syncs itself.** The server timestamps by arrival, so a gap
+   is a real hole; it does not slow-motion through a backlog. Let the player
+   jump forward — do not pause to smooth over a gap, and never seek backwards.
+2. **Treat one `fragLoadError` as normal.** Only 4 s are ever listed, so a short
+   stall outruns them. Re-fetch and retry; escalate only after ~15 s of
+   repeated errors. Destroying and recreating the player costs you a reload of
+   a stream that was already healthy.
+3. A jump-forward watchdog is worth having: if `hls.liveSyncPosition` is more
+   than ~8 s ahead of `currentTime`, set `currentTime` to it.
+4. Alternately, poll `/ping` (open) and read `cams[id].last_view`-driven state
+   rather than inventing your own liveness check.
+
+---
+
+## 2. Archive
+
+Recorded as 60 s MPEG-TS segments in a dated tree, kept 30 days. Served as
+MP4 (remuxed from the TS on first request, cached), with byte ranges.
+
+```
+GET /archive/api/days                          cams and the days each has
+GET /archive/api/hours?cam=&day=YYYY-MM-DD     hours present, with counts
+GET /archive/api/hour?cam=&date=YYYY-MM-DD&hour=H
+                                               manifest: segments + offsets
+GET /archive/api/at?cam=&day=&time=HH:MM:SS    resolve a moment to a segment
+GET /media/{cam}/{Y}/{M}/{D}/{H}/{name}        the media itself
+```
+
+`api/at` accepts `at=<epoch seconds>` instead of `day`+`time`. It answers:
+
+```json
+{"cam":"6030238808","name":"20261221-071130.ts","at":1797833490.0,
+ "offset":60.0,"secs":60,"url":"/media/6030238808/2026/12/21/07/20261221-071130.ts"}
+```
+
+`offset` is where the requested moment sits inside that segment — seek the
+player to it, then play through the following `api/hour` manifest items.
+`404` means nothing covers that moment (gap, retention, or before recording
+started). Show that as "no recording", not as an error.
+
+Time search: the user gives a date and clock time, you call `api/at`, and on
+success you build a queue of that segment plus the rest of its hour. On `404`,
+step to the next available hour from `api/hours` and say so.
+
+Playback details:
+
+- `Accept-Ranges: bytes` and `206` work; use them for scrubbing.
+- `Cache-Control: private, max-age=86400` on media — safe to let the browser
+  cache a segment it already has.
+- `combined` is a valid `cam` for every archive endpoint and is the natural
+  default for a wall display.
+- Days/hours APIs are cheap; poll them no more than once a minute.
+
+---
+
+## 3. Errors
+
+| code | meaning | do |
+|---|---|---|
+| `401` | token missing | load the page with `?t=`, keep the cookie |
+| `503` | live rendition restarting | retry with backoff, show "starting" |
+| `404` on `api/at` | nothing recorded then | step to the next hour |
+| `404` on a `.ts` | segment already rotated out | re-fetch the playlist |
+
+## 4. Layout notes
+
+Live tiles and the archive viewer can share one page, but keep them separate
+components: live wants an always-connected hls.js instance per camera, archive
+wants a seek-able `<video>` with a manifest queue. Do not reuse one `<video>`
+for both.
+
+For a multi-camera wall use `combined` from the archive and the individual
+`/cam/{id}` live streams — do not stack two live players of the same camera.
+
+## 5. Watch out for
+
+- Port `47183` is the old bridge and still runs; port `47184` is this service.
+  Point everything at `47184`.
+- The account allows one P2P session. If you start the old bridge, it takes the
+  session and recording pauses until it goes idle — archive will have holes
+  around that time. Keep the bridge stopped.
+- HTTPS pages need a proxy for this plain-HTTP service, and the token should
+  stay server-side if the page is third-party. Proxy `/cam/*`, `/media/*`
+  and `/archive/*`, forwarding `Bearer`, and rewrite nothing else.
+- Timestamps are server-local (CET/CEST). Do your own formatting but send
+  `day`+`time` in server-local terms.

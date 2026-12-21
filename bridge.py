@@ -27,7 +27,7 @@ from yoosee_cloud.gwell.cloud import P2PAccount
 from yoosee_cloud.gwell.fmp4 import split_nals
 from yoosee_cloud.gwell.iot import is_iot_device
 from yoosee_cloud.gwell.iot_call import IotCall
-from yoosee_cloud.gwell.iot_session import IotSession
+from yoosee_cloud.gwell.iot_session import IotAuthError, IotSession
 from yoosee_cloud.login import LoginFailed, LoginUnavailable, account_login, load_app_keys
 
 HERE = Path(__file__).parent
@@ -61,6 +61,53 @@ RESUME_FRACTION = 0.5
 LIVE_FPS = os.environ.get("LIVE_FPS", "15")
 # keyframe interval in output frames; one second at the default rate
 GOP = str(int(float(LIVE_FPS)))
+# Bandwidth ladder, in output widths; the source is portrait so the height
+# follows. Players pick a rung by measured throughput and step down when the
+# link struggles, so a weak client gets a small picture instead of a stall.
+# Empty disables the ladder (one native-size rendition).
+LADDER = [int(w) for w in os.environ.get("LADDER", "640,480,360").replace(" ", "").split(",") if w]
+# Video bitrate per rung width, kbps-ish; anything unlisted is scaled from these
+RUNG_BITRATE = {640: "800k", 480: "450k", 360: "250k"}
+
+
+def ffmpeg_args(pipe: "Pipeline") -> list[str]:
+    rungs = LADDER or [0]
+    indices = range(len(rungs))
+    chains = ["[0:v]split=%d%s" % (len(rungs), "".join("[s%d]" % i for i in indices))]
+    for i, width in enumerate(rungs):
+        chains.append("[s%d]scale=%d:-2[v%d]" % (i, width, i) if width else "[s%d]null[v%d]" % (i, i))
+    args = [
+        FFMPEG, "-hide_banner", "-loglevel", "error",
+        "-fflags", "nobuffer", "-flags", "low_delay",
+        # timestamp by arrival so playback duration tracks wall time: a stall
+        # then freezes the last frame instead of slipping the stream later
+        "-use_wallclock_as_timestamps", "1",
+        "-f", "hevc", "-i", "pipe:0",
+        "-filter_complex", ";".join(chains),
+    ]
+    for i in indices:
+        args += ["-map", "[v%d]" % i]
+    args += ["-an", "-fps_mode", "cfr", "-r", LIVE_FPS]
+    for i, width in enumerate(rungs):
+        # one keyframe per second: short segments, quick post-stall re-sync
+        args += ["-c:v:%d" % i, "libx264", "-preset:v:%d" % i, "veryfast",
+                 "-tune:v:%d" % i, "zerolatency", "-profile:v:%d" % i, "main",
+                 "-g:v:%d" % i, GOP, "-threads:v:%d" % i, "1"]
+        rate = RUNG_BITRATE.get(width)
+        if rate:
+            # bound the rate so a busy scene cannot blow up a small rung
+            args += ["-b:v:%d" % i, rate, "-maxrate:v:%d" % i, rate,
+                     "-bufsize:v:%d" % i, rate]
+    args += [
+        "-f", "hls", "-hls_time", HLS_TIME,
+        "-hls_list_size", HLS_LIST, "-hls_delete_threshold", "2",
+        "-hls_flags", "delete_segments+omit_endlist+independent_segments",
+        "-master_pl_name", "index.m3u8",
+        "-var_stream_map", " ".join("v:%d" % i for i in indices),
+        "-hls_segment_filename", str(pipe.dir / "%v" / "%d.ts"),
+        str(pipe.dir / "%v" / "index.m3u8"),
+    ]
+    return args
 # how long the player waits for the first playlist before giving up (seconds)
 START_TIMEOUT_S = float(os.environ.get("START_TIMEOUT_S", "45"))
 RETRY_S = float(os.environ.get("RETRY_S", "3"))
@@ -97,6 +144,8 @@ class Pipeline:
 
     @property
     def playlist(self) -> Path:
+        # master playlist; it only appears once ffmpeg has a rendition list,
+        # so it is also the readiness signal
         return self.dir / "index.m3u8"
 
     @property
@@ -108,9 +157,14 @@ class Pipeline:
         return self.task is not None and not self.task.done()
 
 
+def rendition_dir(pipe: "Pipeline") -> Path:
+    """Best rung for a still: the first rendition, which is the largest."""
+    return pipe.dir / "0"
+
+
 def out_dir_of(pipe: "Pipeline") -> Path | None:
     """Newest segment that is no longer being written."""
-    segs = sorted(pipe.dir.glob("*.ts"), key=lambda f: f.stat().st_mtime, reverse=True)
+    segs = sorted(rendition_dir(pipe).glob("*.ts"), key=lambda f: f.stat().st_mtime, reverse=True)
     return segs[1] if len(segs) > 1 else None
 
 
@@ -211,6 +265,8 @@ class Bridge:
         if out.exists():
             shutil.rmtree(out, ignore_errors=True)
         out.mkdir(parents=True, exist_ok=True)
+        for i in range(len(LADDER or [0])):
+            (out / str(i)).mkdir(exist_ok=True)
         pipe = Pipeline(device_id, self.names.get(device_id, str(device_id)), out)
         self.pipelines[device_id] = pipe
         pipe.task = asyncio.create_task(self._run(pipe))
@@ -239,23 +295,7 @@ class Bridge:
             log(f"{pipe.device_id}: camera answered")
 
             pipe.proc = await asyncio.create_subprocess_exec(
-                FFMPEG, "-hide_banner", "-loglevel", "error",
-                "-fflags", "nobuffer", "-flags", "low_delay",
-                # timestamp by arrival so playback duration tracks wall time: a
-                # stall then freezes the last frame instead of slipping the
-                # whole stream later on every hiccup
-                "-use_wallclock_as_timestamps", "1",
-                "-f", "hevc", "-i", "pipe:0",
-                "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
-                # one keyframe per second keeps segments short and makes the
-                # post-stall re-sync wait a fraction of a second
-                "-profile:v", "main", "-g", str(GOP), "-threads", "1",
-                "-an", "-fps_mode", "cfr", "-r", LIVE_FPS,
-                "-f", "hls", "-hls_time", HLS_TIME,
-                "-hls_list_size", HLS_LIST, "-hls_delete_threshold", "2",
-                "-hls_flags", "delete_segments+omit_endlist+independent_segments",
-                "-hls_segment_filename", str(pipe.dir / "%d.ts"),
-                str(pipe.playlist),
+                *ffmpeg_args(pipe),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
@@ -279,11 +319,13 @@ class Bridge:
         except Exception as e:
             pipe.error = f"{type(e).__name__}: {e}"
             log(f"{pipe.device_id}: {pipe.error}")
-            if "taken over" in str(e):
-                # the session itself was evicted: the cached sign-in may be
-                # stale, and reconnecting with it only bounces again
+            if isinstance(e, IotAuthError) or "taken over" in str(e):
+                # refused or evicted: the cached sign-in is spent, and
+                # reconnecting with it only bounces. Nothing else on the box
+                # keeps a session, so a fresh sign-in is available.
                 self.account = None
                 await self.session_invalid()
+                log(f"{pipe.device_id}: signing in again")
         finally:
             proc, call = pipe.proc, pipe.call
             pipe.proc = pipe.call = None
@@ -487,7 +529,7 @@ def make_app(bridge: Bridge) -> web.Application:
             await asyncio.sleep(0.4)
         raise web.HTTPServiceUnavailable(text="camera did not answer in time")
 
-    @routes.get("/cam/{device_id}/{segment}.ts")
+    @routes.get("/cam/{device_id}/{rung:\\d+}/{segment}.ts")
     async def segment(request: web.Request) -> web.StreamResponse:
         bridge.guarded(request)
         device_id = int(request.match_info["device_id"])
@@ -495,11 +537,25 @@ def make_app(bridge: Bridge) -> web.Application:
         if not pipe:
             raise web.HTTPNotFound(text="stream is not running")
         pipe.last_seen = time.monotonic()
-        path = pipe.dir / (request.match_info["segment"] + ".ts")
+        path = pipe.dir / request.match_info["rung"] / (request.match_info["segment"] + ".ts")
         if not path.exists():
             raise web.HTTPNotFound(text="segment gone")
         return web.FileResponse(path, headers={
             "Content-Type": "video/mp2t", "Cache-Control": "no-store"})
+
+    @routes.get(r"/cam/{device_id}/{rung:\d+}/index.m3u8")
+    async def rendition(request: web.Request) -> web.StreamResponse:
+        bridge.guarded(request)
+        device_id = int(request.match_info["device_id"])
+        pipe = bridge.pipelines.get(device_id)
+        if not pipe:
+            raise web.HTTPNotFound(text="stream is not running")
+        pipe.last_seen = time.monotonic()
+        path = pipe.dir / request.match_info["rung"] / "index.m3u8"
+        if not path.exists():
+            raise web.HTTPNotFound(text="rendition gone")
+        return web.FileResponse(path, headers={
+            "Content-Type": "application/vnd.apple.mpegurl", "Cache-Control": "no-store"})
 
     @routes.get("/cam/{device_id}/snapshot.jpg")
     async def snapshot(request: web.Request) -> web.StreamResponse:
