@@ -1,6 +1,11 @@
 #!/bin/bash
-# systemd ExecStart target. .env is not inherited, so source it here.
+# systemd ExecStart target (deploy.sh writes the deployed copy). systemd 229 does
+# not pass EnvironmentFile on here, so source .env; the system ffmpeg is 2.8 and
+# too old, so point at the bundled 7.x runtime.
+cd "$(dirname "$0")"
 set -a
-. "$(dirname "$0")/.env"
+. ./.env
 set +a
-exec "$(dirname "$0")/.venv/bin/python" "$(dirname "$0")/recorder.py" >> "$HOME/yoosee-recorder/recorder.log" 2>&1
+RUNTIME="${RUNTIME:-$HOME/yoosee-bridge/.rt}"
+export FFMPEG="${FFMPEG:-$RUNTIME/ffmpeg}" FFPROBE="${FFPROBE:-$RUNTIME/ffprobe}"
+exec ./.venv/bin/python ./recorder.py >> "$HOME/yoosee-recorder/recorder.log" 2>&1

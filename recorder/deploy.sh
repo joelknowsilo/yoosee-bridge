@@ -90,7 +90,8 @@ RestartSec=5
 WantedBy=default.target
 UNIT
 systemctl --user daemon-reload
-systemctl --user enable --now $SERVICE
+systemctl --user enable $SERVICE
+systemctl --user restart $SERVICE
 
 say "waiting for health"
 for _ in $(seq 1 40); do
@@ -100,6 +101,6 @@ done
 curl -fsS "http://127.0.0.1:$PORT/ping" >/dev/null 2>&1 || die "did not come up; journalctl --user -u $SERVICE -n 40"
 
 echo
-echo "  token  : $(grep '^BRIDGE_TOKEN=' "$APP_DIR/.env" | cut -d= -f2-)"
+echo "  token  : in $APP_DIR/.env (BRIDGE_TOKEN)"
 echo "  logs   : journalctl --user -fu $SERVICE; tail -f $HOME/yoosee-recorder/recorder.log"
 echo "  open   : http://127.0.0.1:$PORT/archive?t=<token>"

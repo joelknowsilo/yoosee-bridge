@@ -3,15 +3,21 @@
 For the agent building the browser viewer. Read whole before coding.
 
 Service base URL: `http://37.187.120.115:47184` (note the port — this is the
-recorder, not the old live bridge on 47183).
+recorder; the old live bridge on 47183 is retired).
 
-Token: `<token>`. Send it as `?t=<token>` or
+Token: ask the owner (it is `BRIDGE_TOKEN` in the recorder's `.env`; never commit it). Send it as `?t=<token>` or
 `Authorization: Bearer <token>`. Any request with a valid `?t=` also sets a
 `bt` cookie (24 h, httpOnly) that authorises the rest of the page's requests,
 so load the page once with `?t=` and relative URLs then just work.
 
 Camera ids: `6030238808` (Terrace), `6483658715` (Reception), and the pseudo
 camera `combined` (both side by side) — `combined` exists for *archive only*.
+
+Audio: every live rung and every archived file carries one AAC mono track
+(the camera's microphone). `combined` carries both cameras' sound mixed.
+Files recorded before 2026-12-21 ~08:00 CET may have no audio track. Browsers
+block sound until the user interacts, so start players muted and offer an
+unmute control.
 
 ---
 
@@ -128,11 +134,10 @@ For a multi-camera wall use `combined` from the archive and the individual
 
 ## 5. Watch out for
 
-- Port `47183` is the old bridge and still runs; port `47184` is this service.
-  Point everything at `47184`.
-- The account allows one P2P session. If you start the old bridge, it takes the
-  session and recording pauses until it goes idle — archive will have holes
-  around that time. Keep the bridge stopped.
+- Port `47183` was the old bridge; it is retired (unit disabled, code deleted).
+  Port `47184` is this service. Point everything at `47184`.
+- The account allows one P2P session. Never run a second client against it:
+  whoever signs in last takes the session and the recorder gets holes.
 - HTTPS pages need a proxy for this plain-HTTP service, and the token should
   stay server-side if the page is third-party. Proxy `/cam/*`, `/media/*`
   and `/archive/*`, forwarding `Bearer`, and rewrite nothing else.

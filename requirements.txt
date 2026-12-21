@@ -1,2 +1,0 @@
-aiohttp==3.11.11
-cryptography==44.0.0

@@ -72,6 +72,15 @@ AUDIO = os.environ.get("AUDIO", "1") == "1"
 AUDIO_BITRATE = os.environ.get("AUDIO_BITRATE", "32k")
 LIVE_LADDER = [int(w) for w in os.environ.get("LIVE_LADDER", "640,400").replace(" ", "").split(",") if w]
 LIVE_BITRATE = {640: "800k", 400: "350k", 480: "450k", 360: "250k"}
+# x264 preset for the live rungs. The box is an Atom N2800 shared with other
+# work: per camera, veryfast at 640 px costs ~87% of a core, ultrafast ~35%.
+# With veryfast two cameras need more CPU than the box has, ffmpeg falls
+# behind, the input pipe fills and whole frames get dropped.
+LIVE_PRESET = os.environ.get("LIVE_PRESET", "ultrafast")
+# frames waiting for ffmpeg beyond the kernel pipe; past this the writer drops
+# until the next keyframe rather than handing the decoder a broken reference
+PIPE_BYTES = 1 << 20
+BACKLOG_MAX = int(os.environ.get("BACKLOG_MAX", str(4 << 20)))
 # a live viewer is considered present for this long after its last request
 LIVE_IDLE_S = float(os.environ.get("LIVE_IDLE_S", "25"))
 
@@ -128,6 +137,52 @@ def tree_bytes(path: Path) -> int:
     return total
 
 
+class PipeWriter:
+    """Non-blocking writer for one media pipe that never splits a frame.
+
+    os.write on a full non-blocking pipe writes only part of a large frame;
+    discarding the rest corrupts the stream from that point on. Keep the
+    remainder queued and finish it first. If ffmpeg falls so far behind that
+    the queue passes BACKLOG_MAX, drop the queue and (for video) everything
+    up to the next keyframe, so the decoder restarts cleanly.
+    """
+
+    def __init__(self, fd: int, video: bool) -> None:
+        self.fd, self.video = fd, video
+        self.queue = bytearray()
+        self.resync = False
+        self.dropped = 0
+        try:
+            import fcntl
+            fcntl.fcntl(fd, getattr(fcntl, "F_SETPIPE_SZ", 1031), PIPE_BYTES)
+        except OSError:
+            pass
+
+    def flush(self) -> None:
+        while self.queue:
+            try:
+                n = os.write(self.fd, self.queue)
+            except BlockingIOError:
+                return
+            del self.queue[:n]
+
+    def write(self, data: bytes, keyframe: bool = True) -> None:
+        self.flush()
+        if self.resync:
+            if not keyframe:
+                self.dropped += 1
+                return
+            self.resync = False
+        if len(self.queue) + len(data) > BACKLOG_MAX:
+            self.queue.clear()
+            self.dropped += 1
+            self.resync = self.video and not keyframe
+            if self.resync:
+                return
+        self.queue += data
+        self.flush()
+
+
 @dataclass
 class Camera:
     device_id: int
@@ -181,11 +236,16 @@ class Recorder:
             finally:
                 proc, cam.proc = cam.proc, None
                 if proc and proc.returncode is None:
-                    proc.kill()
+                    # the input pipes are closed by now: give ffmpeg a moment
+                    # to finish the open segment instead of losing that minute
                     try:
                         await asyncio.wait_for(proc.wait(), 5)
                     except asyncio.TimeoutError:
-                        pass
+                        proc.kill()
+                        try:
+                            await asyncio.wait_for(proc.wait(), 5)
+                        except asyncio.TimeoutError:
+                            pass
             if self.stopping:
                 break
             await asyncio.sleep(RETRY_S)
@@ -246,7 +306,7 @@ class Recorder:
             if afd is not None:
                 args += ["-map", "1:a"]
             args += ["-c:v:%d" % i, "libx264", "-preset:v:%d" % i,
-                     "veryfast" if i == 0 else "ultrafast",
+                     LIVE_PRESET,
                      "-tune:v:%d" % i, "zerolatency", "-g:v:%d" % i, "15",
                      "-threads:v:%d" % i, "1", "-b:v:%d" % i, rate,
                      "-maxrate:v:%d" % i, rate, "-bufsize:v:%d" % i, rate]
@@ -282,23 +342,18 @@ class Recorder:
             # raw (not asyncio) pipes for the media: the transport objects add
             # buffering and pause the reader, and an audio track next to video
             # needs to be written without waiting on it
-            vfd = cam.vfd = os.pipe2(os.O_NONBLOCK)
-            afd = cam.afd = os.pipe2(os.O_NONBLOCK)
-            os.set_blocking(vfd[1], False)
-            os.set_blocking(afd[1], False)
-            if AUDIO:
+            vfd = os.pipe2(os.O_NONBLOCK)
+            afd = os.pipe2(os.O_NONBLOCK) if AUDIO else None
+            fds = (vfd[0],) + ((afd[0],) if afd else ())
+            try:
                 proc = cam.proc = await asyncio.create_subprocess_exec(
-                    *self._ffmpeg_args(stage, live, vfd[0], afd[0]),
-                    pass_fds=(vfd[0], afd[0]),
+                    *self._ffmpeg_args(stage, live, vfd[0], afd[0] if afd else None),
+                    pass_fds=fds, stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
-                os.close(vfd[0])
-                os.close(afd[0])
-                cam.vfd, cam.afd = vfd[1], afd[1]
-            else:
-                cam.vfd = cam.afd = None
-                proc = cam.proc = await asyncio.create_subprocess_exec(
-                    *self._ffmpeg_args(stage, live), stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            finally:
+                for fd in fds:
+                    os.close(fd)
+            cam.vfd, cam.afd = vfd[1], (afd[1] if afd else None)
             err = asyncio.create_task(self._drain(cam))
             try:
                 await self._pump(cam, call)
@@ -318,21 +373,17 @@ class Recorder:
                 log(f"{cam.device_id} ffmpeg: {text[:200]}")
 
     async def _pump(self, cam: Camera, call: IotCall) -> None:
-        assert cam.proc and cam.vfd is not None and cam.afd is not None
-        vfd, afd = cam.vfd, cam.afd
-        last_drain = time.monotonic()
+        assert cam.proc and cam.vfd is not None
+        vw = PipeWriter(cam.vfd, True)
+        aw = PipeWriter(cam.afd, False) if cam.afd is not None else None
+        last_check = time.monotonic()
         started = False
-        drop_v = drop_a = 0
         try:
             async for unit in call.units(with_audio=AUDIO):
                 if isinstance(unit, AudioUnit):
-                    if not started:
-                        continue
-                    for frame in unit.frames:
-                        try:
-                            os.write(afd, frame)
-                        except BlockingIOError:
-                            drop_a += 1
+                    if started and aw:
+                        for frame in unit.frames:
+                            aw.write(frame)
                     continue
                 if not hasattr(unit, "codec"):
                     continue
@@ -346,25 +397,30 @@ class Recorder:
                     started = True
                     log(f"{cam.device_id}: recording")
                 cam.units += 1
-                try:
-                    os.write(vfd, b"".join(b"\0\0\0\1" + n for n in nals))
-                except BlockingIOError:
-                    drop_v += 1
+                vw.write(b"".join(b"\0\0\0\1" + n for n in nals), bool(unit.keyframe))
+                if aw:
+                    aw.flush()
                 now = time.monotonic()
-                if now - last_drain > 5:
-                    last_drain = now
+                if now - last_check > 5:
+                    last_check = now
                     if cam.proc.returncode is not None:
                         raise RuntimeError("ffmpeg exited")
+                    lost = (vw.dropped, aw.dropped if aw else 0)
+                    if any(lost):
+                        log(f"{cam.device_id}: ffmpeg behind, dropped {lost[0]} video / {lost[1]} audio frames")
+                        vw.dropped = 0
+                        if aw:
+                            aw.dropped = 0
                 if self.paused:
                     raise RuntimeError("paused by quota guard")
         finally:
-            for fd in (vfd, afd):
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            if drop_v or drop_a:
-                log(f"{cam.device_id}: dropped {drop_v} video / {drop_a} audio frames (pipe full)")
+            for fd in (cam.vfd, cam.afd):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            cam.vfd = cam.afd = None
 
     # ---- staging -> archive --------------------------------------------
     async def move_loop(self) -> None:
@@ -415,7 +471,7 @@ class Recorder:
             except Exception as e:
                 log(f"composite: {type(e).__name__}: {e}")
 
-    def _archived_minutes(self, limit: int = 30) -> list[tuple[str, list[Path]]]:
+    def _archived_minutes(self, limit: int = 30) -> list[tuple[str, list[list[Path]]]]:
         """Finished-minute buckets present for every camera, oldest first.
 
         The cameras are independent pipelines, so their files never share a
@@ -438,7 +494,7 @@ class Recorder:
             day, hour = minute[:8], minute[8:10]
             if (ARCHIVE / COMBINED / day[:4] / day[4:6] / day[6:8] / hour / (minute + "00.ts")).exists():
                 continue
-            out.append((minute, [p for b in per_cam for p in sorted(b[minute])]))
+            out.append((minute, [sorted(b[minute]) for b in per_cam]))
         return out[-limit:]
 
     async def _composite_pass(self) -> None:
@@ -446,19 +502,36 @@ class Recorder:
         for minute, srcs in self._archived_minutes():
             await self._composite(srcs, minute)
 
-    async def _composite(self, srcs: list[Path], minute: str) -> None:
+    async def _has_audio(self, path: Path) -> bool:
+        proc = await asyncio.create_subprocess_exec(
+            FFPROBE, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0",
+            str(path), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await proc.communicate()
+        return bool(out.strip())
+
+    async def _composite(self, srcs: list[list[Path]], minute: str) -> None:
         out = STAGE / COMBINED
         out.mkdir(parents=True, exist_ok=True)
         name = minute + "00.ts"
+        # one tile per camera: if a camera restarted inside the minute, take
+        # its longest piece rather than adding a third tile
+        tiles = [max(files, key=lambda f: f.stat().st_size) for files in srcs]
         args = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin"]
-        for p in srcs:
+        for p in tiles:
             args += ["-i", str(p)]
-        graph = "".join(f"[{i}:v]fps={FPS},scale=640:720,format=yuv420p[s{i}];" for i in range(len(srcs)))
-        graph += "".join(f"[s{i}]" for i in range(len(srcs)))
-        graph += f"hstack=inputs={len(srcs)},format=yuv420p[out]"
-        args += ["-filter_complex", graph, "-map", "[out]", "-c:v", "libx264", "-preset", "veryfast",
+        graph = "".join(f"[{i}:v]fps={FPS},scale=640:720,format=yuv420p[s{i}];" for i in range(len(tiles)))
+        graph += "".join(f"[s{i}]" for i in range(len(tiles)))
+        graph += f"hstack=inputs={len(tiles)},format=yuv420p[out]"
+        # both cameras' sound, mixed: the composite is the "what happened" view
+        voiced = [i for i, p in enumerate(tiles) if await self._has_audio(p)]
+        if voiced:
+            graph += ";" + "".join(f"[{i}:a]" for i in voiced)
+            graph += (f"amix=inputs={len(voiced)}:duration=longest:normalize=0[aout]" if len(voiced) > 1
+                      else "anull[aout]")
+        audio = ["-map", "[aout]", "-c:a", "aac", "-b:a", AUDIO_BITRATE, "-ac", "1"] if voiced else ["-an"]
+        args += ["-filter_complex", graph, "-map", "[out]", *audio, "-c:v", "libx264", "-preset", "veryfast",
                  "-tune", "stillimage", "-crf", COMPOSITE_CRF, "-g", str(int(float(FPS)) * SEGMENT_S),
-                 "-an", "-f", "segment", "-segment_time", str(SEGMENT_S), "-reset_timestamps", "1",
+                 "-f", "segment", "-segment_time", str(SEGMENT_S), "-reset_timestamps", "1",
                  "-strftime", "1", str(out / name)]
         proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.DEVNULL,
                                                     stderr=asyncio.subprocess.PIPE)

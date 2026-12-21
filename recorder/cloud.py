@@ -42,7 +42,9 @@ def log(msg: str) -> None:
     print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
 
 
-BRIDGE_PING = os.environ.get("BRIDGE_PING", "http://127.0.0.1:47183/ping")
+# The old live bridge (47183) is retired; the recorder serves live itself.
+# Set BRIDGE_PING only if some other live service shares the account again.
+BRIDGE_PING = os.environ.get("BRIDGE_PING", "")
 # own client id, so the two services are distinguishable in the vendor's
 # session bookkeeping rather than looking like the same client twice
 CLIENT_TAG = os.environ.get("CLIENT_TAG", "recorder")
@@ -54,6 +56,8 @@ class Kicked(IotError):
 
 def bridge_busy(timeout: float = 3.0) -> bool:
     """True while the live bridge holds a pipeline or used one just now."""
+    if not BRIDGE_PING:
+        return False
     try:
         with urllib.request.urlopen(BRIDGE_PING, timeout=timeout) as r:
             data = json.loads(r.read().decode())

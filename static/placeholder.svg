@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" width="400" height="300">
-  <rect width="400" height="300" fill="#11141a"/>
-  <g fill="none" stroke="#39414d" stroke-width="2">
-    <rect x="150" y="118" width="100" height="64" rx="10"/>
-    <circle cx="200" cy="150" r="20"/>
-    <path d="M150 134l-18-10v52l18-10"/>
-  </g>
-  <text x="200" y="216" fill="#5a636f" font-family="system-ui,sans-serif" font-size="13" text-anchor="middle">no frame yet</text>
-</svg>

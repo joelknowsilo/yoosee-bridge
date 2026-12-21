@@ -2,8 +2,7 @@
 
 Everything you need to take this over. Read it all before touching anything.
 
-You are continuing work that is partly live, partly broken. There is one known
-bug (below) that is the first thing to fix.
+Last updated 2026-12-21 after the takeover. Section 3 has the current state.
 
 ---
 
@@ -26,7 +25,7 @@ enable-linger` could NOT be applied (no sudo), so a reboot needs a manual
 | unit | port | what |
 |---|---|---|
 | `yoosee-recorder` | 47184 | recording + live + archive. **Current.** |
-| `yoosee-bridge` | 47183 | the old live-only service. Currently stopped and must stay stopped (see §4). |
+| `yoosee-bridge` | 47183 | the old live-only service. **Retired 2026-12-21**: unit disabled, code deleted from the repo. |
 
 Paths on the server:
 
@@ -34,14 +33,14 @@ Paths on the server:
   `recorder.log`)
 - `~/.local/share/yoosee-recorder/{archive,stage,live,cache}` — archive tree,
   in-progress segments, live HLS, transcode cache
-- `~/yoosee-bridge/app` — old bridge deployment; `~/yoosee-bridge/.rt/` has a
-  static **ffmpeg 7.0.2**, **ffprobe** and **python 3.12** used by both services
+- `~/yoosee-bridge/app` — old bridge deployment (unused); `~/yoosee-bridge/.rt/` has a
+  static **ffmpeg 7.0.2**, **ffprobe** and **python 3.12** used by the recorder — keep it
   (the system ffmpeg is 2.8 and too old — do not use it)
 
-**Credentials** live only in the two `.env` files on the server. Do not commit
-them. Account: `<account e-mail>`. Cameras: `6030238808` (Terrace),
-`6483658715` (Reception), both IoTVideo-generation. Token for every HTTP
-request: `<token>`.
+**Credentials** (vendor account, `BRIDGE_TOKEN`) live only in the recorder's
+`.env` on the server. Never commit them or paste them into docs: this repo is
+**public**. Cameras: `6030238808` (Terrace), `6483658715` (Reception), both
+IoTVideo-generation.
 
 ---
 
@@ -50,58 +49,64 @@ request: `<token>`.
 The cameras speak a proprietary UDP P2P protocol that browsers cannot. A
 server-side service holds that session, decodes, and re-serves the picture.
 
-Originally that was `bridge.py`, live-only and lazy (start on request, stop
-when idle). It now sits behind a **recorder** which runs 24/7, keeps a 30-day
-rolling archive and also cuts the live stream from the same encode — one
-session, one decode. `bridge.py` is legacy and should eventually be deleted.
-
-`yoosee_cloud/` is vendored protocol code (MIT, from ha-yoosee) — Gwell/IoTVideo
-framing, RC5, KCP, MTP, login, cloud device list. Each service has its own copy
-(`recorder/yoosee_cloud/` is the one in use). Keep both copies in step if you
-change one, or better: delete the bridge's copy with the bridge.
+Originally that was `bridge.py`, live-only and lazy. It was replaced by the
+**recorder**, which runs 24/7, keeps a 30-day rolling archive and cuts the live
+stream from the same decode — one session, one decode. `bridge.py` and its copy
+of `yoosee_cloud/` were deleted on 2026-12-21; `recorder/yoosee_cloud/` is the
+only copy of the vendored protocol code (MIT, from ha-yoosee).
 
 ---
 
-## 3. State — what works, what does not
+## 3. State (2026-12-21, after the takeover)
 
-Verified working:
+Working and verified on the server:
 
-- Cloud login, session, device list, both cameras streaming.
-- Recorder: 24/7 capture of both cameras, 1 fps, H.264, 60 s segments into a
-  dated tree, plus a `combined` side-by-side composite at 1280x720.
-- Retention (whole hours past 30 days) and a disk-quota guard that pauses
-  capture and prunes rather than filling the disk.
-- Live HLS ladder, 2 rungs (640 px / 800k, 400 px / 350k), **with audio**.
-- Archive HTTP API and media, MP4 with byte ranges, time lookup.
-- Auth (`?t=`, `Bearer`, `bt` cookie), and `VIEWER_SPEC.md` is written for the
-  viewer agent.
+- Both cameras recorded 24/7: 1 fps H.264, 60 s segments, **with audio**
+  (AAC mono), into the dated tree. The "0-byte per-camera segments" bug was
+  already gone when this was taken over: files in `stage/` are 0 bytes only
+  while ffmpeg still buffers them; finished ones move to `archive/`.
+- `combined` composite 1280x720, now with both cameras' audio mixed. One tile
+  per camera (if a camera restarted inside a minute, its longest piece is used,
+  instead of adding a third tile).
+- Live ladder, 640 px / 800k and 400 px / 350k, both with audio.
+- `api/at`, `api/hour`, `/media` (200, and 206 on ranges); 404 only for gaps.
+- Retention and the quota guard, proven against a throwaway tree with the real
+  code (`prune_once`, `quota_loop`): hours past 30 days removed; over the cap
+  capture pauses, oldest hours go first, then capture resumes. The real
+  archive was not touched for this.
+- Recorder restarts cleanly (`deploy.sh` restarts it) and resumes recording.
 
-**The bug to fix first:**
+**CPU is the limit.** The box is an Intel Atom N2800 (2 cores / 4 threads,
+2011), shared with another user's torrent client. Measured per camera at
+15 fps: HEVC decode ~28% of a core, 640 px x264 `veryfast` ~87%,
+`ultrafast` ~35%, 400 px `ultrafast` ~25%. With `veryfast` two cameras needed
+more CPU than the box has: ffmpeg fell behind, the input pipe filled, frames
+were dropped, and the partial writes corrupted the HEVC stream (the endless
+"Could not find ref with POC" / "Duplicate POC" lines). Fixed by:
 
-Per-camera archive output writes **0-byte segments** and says nothing but HEVC
-decoder noise. Live output and the `combined` composite are fine. Cause: with
-several outputs, each output needs its own `-map`; the archive branch has
-`-map [va]` and `-map 1:a` now, but ffmpeg still terminates that output
-(`Nothing was written into output file...`). The working shape was reproduced
-by hand on the server in `~/stalltest/C` — copy that invocation exactly. It is
-in `recorder/recorder.py::Recorder._ffmpeg_args`; compare it against the
-hand-test and find the difference (suspects: `-an`/`-c:a` scoping across
-outputs, `-fps_mode`/`-r` placement, `-force_key_frames` with two outputs).
-Per-camera archive audio **is** now mapped; the same fix that made `combined`
-work has to be applied to the per-camera branch.
+- `LIVE_PRESET=ultrafast` (env, default) for the live rungs;
+- `PipeWriter`: 1 MB pipes, never split a frame, queue the remainder; past
+  `BACKLOG_MAX` drop to the next keyframe instead of feeding broken references;
+- stopping ffmpeg by closing its input and waiting, so a restart does not lose
+  the open minute.
 
-Also outstanding:
+After the fix: no decoder errors and no dropped frames; load ~4 instead of ~6.
 
-- Audio was just added and is only proven on the *live* side. Confirm it lands
-  in archived per-camera and `combined` files once the above is fixed. Audio is
-  AAC 16 kHz mono as delivered by the camera, copied to 32k mono — do not
-  re-encode needlessly, and never transcode the source.
-- `recorder/static/archive.html` still links live to the old bridge on 47183.
-- The bridge should be retired (`systemctl --user disable --now yoosee-bridge`)
-  once the viewer uses the recorder; then delete `bridge.py` and its unit.
-- Reboot persistence needs `loginctl enable-linger` (needs sudo).
+Still open:
 
----
+- Terrace (`6030238808`) still drops out now and then with "camera stopped
+  sending the picture" (15 s without video) and reconnects within ~15 s. With
+  nothing dropped on our side, this is the camera / vendor relay, not this box.
+- A faster box would remove the CPU ceiling (a 4 vCPU cloud VM is ~4-6x this
+  Atom). The owner decides on purchases.
+- Reboot persistence still needs `loginctl enable-linger` (needs sudo); after a
+  reboot run `systemctl --user start yoosee-recorder`.
+- Audio is re-encoded to AAC 32k mono (cheap at 16 kHz); `-c:a copy` would
+  save a little CPU but was not tried.
+- The camera token was committed in plain text to this public repo
+  (`INTEGRATION.md`, pushed earlier) and must be **rotated**: change
+  `BRIDGE_TOKEN` in the recorder's `.env`, restart, and update every proxy that
+  uses it.
 
 ## 4. The one hard constraint: a single session
 
@@ -112,10 +117,9 @@ measured.
 
 Therefore:
 
-- The recorder owns the session. Do not run the bridge alongside it.
-- `recorder/cloud.py` contains "yield" logic: before signing in it polls the
-  bridge's `/ping` and waits while a live view is up. With the bridge retired
-  this is vestigial but harmless — tidy it when you delete the bridge.
+- The recorder owns the session. Nothing else may sign in to the account.
+- `recorder/cloud.py` still has the old "yield to the bridge" logic, now off
+  by default (`BRIDGE_PING` unset).
 - Never start two recorders, and never point a second process at the account
   while recording is up.
 - Do not restart the recorder casually while someone is watching; expect a few
@@ -132,8 +136,8 @@ Live:
   `startLevel: -1` in players.
 - Must stay at the live edge. The encoder timestamps by *arrival*
   (`-use_wallclock_as_timestamps`) so a gap is a real hole, not slow motion; a
-  pacer in the bridge sheds whole GOPs when >3 s behind. The recorder should
-  get the same treatment if it does not already keep up.
+  the recorder's `PipeWriter` drops to the next keyframe when ffmpeg falls
+  behind by more than `BACKLOG_MAX`.
 - Audio must be present and in sync. Echo cancellation and two-way audio are
   **not** required.
 - ~4 s latency is accepted. WebRTC was raised by the user as a possible
@@ -186,8 +190,9 @@ There is no test suite. Verify by hand, on the server, with the token:
 - `ffprobe` every rung: 640 and 400 wide, both with audio.
 - Archive: `api/at` returns a segment, `/media` returns `200` and `206` on a
   range request.
-- Retention/quota: `RETENTION_DAYS`/`MAX_GB` can be lowered temporarily to
-  prove pruning, then restored.
+- Retention/quota: do NOT lower `RETENTION_DAYS` on the live service (it deletes
+  real footage). Import `recorder.py` with `ARCHIVE_ROOT` etc. pointing at a
+  temp tree and call `prune_once()` / run `quota_loop()` with a tiny `MAX_GB`.
 - Always finish by confirming both services and the archive are still healthy —
   a lot of this breaks silently.
 
@@ -210,8 +215,13 @@ There is no test suite. Verify by hand, on the server, with the token:
   `set -a; . .env`. `run.sh` must also export `FFMPEG`/`FFPROBE` to the
   bundled 7.0.2 binaries.
 - Use raw non-blocking pipe fds for media when audio is on; asyncio's stream
-  writer stalls one track behind the other.
+  writer stalls one track behind the other. A non-blocking `os.write` can be
+  partial: never ignore its return value (that corrupted the stream before).
 - `ffprobe`/`ffmpeg` from `/usr/bin` are 2.8 — always the `.rt` ones.
+- The server's python3 is 3.5: use the venv / `.rt` python for anything modern.
+- `deploy.sh` rsyncs with `--delete` into `~/yoosee-recorder/app` and restarts
+  the unit; `.env` and `.venv` are kept.
+- This repo is public. No tokens, passwords or account e-mails in it.
 
 ---
 
