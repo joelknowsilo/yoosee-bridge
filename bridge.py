@@ -23,7 +23,7 @@ from aiohttp import web
 
 from yoosee_cloud.cloud_devices import DeviceListError, devices, fetch_device_list
 from yoosee_cloud.gwell.account import AppKeys
-from yoosee_cloud.gwell.flv import FlvMuxer
+from yoosee_cloud.gwell.cloud import P2PAccount
 from yoosee_cloud.gwell.fmp4 import split_nals
 from yoosee_cloud.gwell.iot import is_iot_device
 from yoosee_cloud.gwell.iot_call import IotCall
@@ -47,10 +47,29 @@ HLS_TIME = os.environ.get("HLS_TIME", "1")
 HLS_LIST = os.environ.get("HLS_LIST", "4")
 # tear a pipeline down after this many seconds without an HLS request
 IDLE_S = float(os.environ.get("IDLE_S", "25"))
+# Catch-up pacing. After a network stall the p2p backlog arrives far faster
+# than real time; if it is written out unfiltered the player slips further
+# behind on every hiccup. Video older than this many seconds behind the newest
+# frame the camera has sent is dropped instead, so the picture re-syncs to now.
+# 0 disables the drop entirely.
+LIVE_LAG_S = float(os.environ.get("LIVE_LAG_S", "3"))
+# once shedding, keep going until the backlog is down to this share of the
+# budget, so the pacer cannot flip in and out of drop mode mid-burst
+RESUME_FRACTION = 0.5
+# Output frame rate. Forcing cfr against wall-clock timestamps keeps segment
+# durations honest: gaps become real holes rather than slow motion.
+LIVE_FPS = os.environ.get("LIVE_FPS", "15")
+# keyframe interval in output frames; one second at the default rate
+GOP = str(int(float(LIVE_FPS)))
 # how long the player waits for the first playlist before giving up (seconds)
 START_TIMEOUT_S = float(os.environ.get("START_TIMEOUT_S", "45"))
 RETRY_S = float(os.environ.get("RETRY_S", "3"))
 MAX_STREAMS = int(os.environ.get("MAX_STREAMS", "8"))
+# distinguishes this service from another one on the same account, which
+# otherwise takes the session over on every sign-in
+CLIENT_TAG = os.environ.get("CLIENT_TAG", "bridge")
+ACCOUNT_TTL_S = float(os.environ.get("ACCOUNT_TTL_S", "1800"))
+DEVICE_LIST_TTL_S = float(os.environ.get("DEVICE_LIST_TTL_S", "300"))
 
 
 def log(msg: str) -> None:
@@ -72,6 +91,9 @@ class Pipeline:
     keyframe_codec: str | None = None
     error: str | None = None
     viewers: int = 0
+    newest_pts: int | None = None
+    dropped: int = 0
+    resyncs: int = 0
 
     @property
     def playlist(self) -> Path:
@@ -97,12 +119,30 @@ class Bridge:
         self.keys: AppKeys = load_app_keys(path=HERE / "yoosee_cloud" / "app_keys.json")
         self.session: IotSession | None = None
         self.session_lock = asyncio.Lock()
+        self.account: P2PAccount | None = None
+        self.account_lock = asyncio.Lock()
+        self.account_deadline = 0.0
         self.list_lock = asyncio.Lock()
+        self.list_deadline = 0.0
         self.names: dict[int, str] = {}
         self.pipelines: dict[int, Pipeline] = {}
         self.stopping = False
 
     # ---- cloud ---------------------------------------------------------
+    async def _account(self) -> P2PAccount:
+        """Signed-in account, reused until the session dies.
+
+        Signing in afresh on every device-list fetch used to drop the live
+        pipelines (the cloud invalidates the older sign-in), so the account and
+        its device list are cached and only renewed when the session fails.
+        """
+        async with self.account_lock:
+            if self.account and time.monotonic() < self.account_deadline:
+                return self.account
+            self.account = await account_login(self.keys, ACCOUNT, PASSWORD, REGION, tag=CLIENT_TAG)
+            self.account_deadline = time.monotonic() + ACCOUNT_TTL_S
+            return self.account
+
     async def _session(self) -> IotSession:
         session = self.session
         if session and session.alive:
@@ -113,17 +153,40 @@ class Bridge:
                 return session
             if session:
                 session.close()
-            account = await account_login(self.keys, ACCOUNT, PASSWORD, REGION)
+            account = await self._account()
             session = IotSession(account)
             await session.start()
             self.session = session
             log("cloud session up")
             return session
 
+    async def session_invalid(self) -> None:
+        """Tear the shared session down after a takeover.
+
+        Every pipeline runs over the one session, so when the cloud kicks us
+        they all fail at once; each one clears the cache and they would then
+        race to build a fresh session. Doing it under the lock, once, means the
+        next pipeline open sign-ins cleanly.
+        """
+        async with self.session_lock:
+            session, self.session = self.session, None
+            if session:
+                session.close()
+
     async def refresh(self) -> dict[int, str]:
+        """Device id -> name, fetched at most every DEVICE_LIST_TTL_S."""
         async with self.list_lock:
-            account = await account_login(self.keys, ACCOUNT, PASSWORD, REGION)
-            listed = await fetch_device_list(account, self.keys, ACCOUNT, REGION)
+            if self.names and time.monotonic() < self.list_deadline:
+                return dict(self.names)
+            account = await self._account()
+            try:
+                listed = await fetch_device_list(account, self.keys, ACCOUNT, REGION, tag=CLIENT_TAG)
+            except Exception:
+                # the cached account may have been invalidated; drop it and let
+                # the next attempt sign in again
+                self.account = None
+                raise
+            self.list_deadline = time.monotonic() + DEVICE_LIST_TTL_S
             found = {}
             for item in devices(listed):
                 device_id = int(item["devId"])
@@ -178,10 +241,16 @@ class Bridge:
             pipe.proc = await asyncio.create_subprocess_exec(
                 FFMPEG, "-hide_banner", "-loglevel", "error",
                 "-fflags", "nobuffer", "-flags", "low_delay",
+                # timestamp by arrival so playback duration tracks wall time: a
+                # stall then freezes the last frame instead of slipping the
+                # whole stream later on every hiccup
+                "-use_wallclock_as_timestamps", "1",
                 "-f", "hevc", "-i", "pipe:0",
                 "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
-                "-profile:v", "main", "-g", "40", "-threads", "1",
-                "-an",
+                # one keyframe per second keeps segments short and makes the
+                # post-stall re-sync wait a fraction of a second
+                "-profile:v", "main", "-g", str(GOP), "-threads", "1",
+                "-an", "-fps_mode", "cfr", "-r", LIVE_FPS,
                 "-f", "hls", "-hls_time", HLS_TIME,
                 "-hls_list_size", HLS_LIST, "-hls_delete_threshold", "2",
                 "-hls_flags", "delete_segments+omit_endlist+independent_segments",
@@ -210,6 +279,11 @@ class Bridge:
         except Exception as e:
             pipe.error = f"{type(e).__name__}: {e}"
             log(f"{pipe.device_id}: {pipe.error}")
+            if "taken over" in str(e):
+                # the session itself was evicted: the cached sign-in may be
+                # stale, and reconnecting with it only bounces again
+                self.account = None
+                await self.session_invalid()
         finally:
             proc, call = pipe.proc, pipe.call
             pipe.proc = pipe.call = None
@@ -235,11 +309,12 @@ class Bridge:
     async def _pump(self, pipe: Pipeline) -> None:
         assert pipe.call and pipe.proc and pipe.proc.stdin
         stdin = pipe.proc.stdin
-        mux = FlvMuxer()
         last_drain = time.monotonic()
         seen = 0
         started = False
-        params: tuple[bytes, ...] = ()
+        dropping = False
+        origin_wall: float | None = None
+        origin_pts = 0
         try:
             async for unit in pipe.call.units():
                 seen += 1
@@ -252,6 +327,36 @@ class Bridge:
                     log(f"{pipe.device_id}: playlist ready")
                 if not hasattr(unit, "codec"):
                     continue
+                # Pacing. The p2p backlog arrives far faster than real time after
+                # a stall, so a unit's own pts says nothing about how far behind
+                # live it is. Compare the media clock with the wall clock: an
+                # anchor is (wall time, pts) at the last accepted frame, and a
+                # frame whose projected wall time has already passed by more
+                # than the budget is stale. Anchor slowly, to absorb jitter in
+                # delivery without letting the clock creep.
+                pts = unit.pts
+                now = time.monotonic()
+                if origin_wall is None:
+                    origin_wall, origin_pts = now, pts
+                # Media time handed to ffmpeg versus wall time elapsed. If we
+                # have written more video than real time has passed, the player
+                # is running behind live and the excess is the lag to shed.
+                # Negative is a healthy buffer (nothing is being held back).
+                lag = (pts - origin_pts) / 1_000_000 - (now - origin_wall)
+                if LIVE_LAG_S > 0:
+                    if not dropping and lag > LIVE_LAG_S:
+                        dropping = True
+                        pipe.resyncs += 1
+                        log(f"{pipe.device_id}: {lag:.1f}s behind live, shedding frames")
+                    elif dropping and lag <= LIVE_LAG_S * RESUME_FRACTION:
+                        dropping = False
+                        log(f"{pipe.device_id}: caught up ({lag:.1f}s)")
+                # while shedding, only whole GOPs are passed, each starting on
+                # its own keyframe, so the picture keeps moving at keyframe rate
+                # and re-syncs as soon as the excess has been thrown away
+                if dropping and not unit.keyframe:
+                    pipe.dropped += 1
+                    continue
                 nals = split_nals(unit.data)
                 if not started:
                     if not unit.keyframe:
@@ -263,7 +368,6 @@ class Bridge:
                 else:
                     pipe.keyframe = b"".join(b"\0\0\0\1" + n for n in nals)
                 stdin.write(b"".join(b"\0\0\0\1" + n for n in nals))
-                now = time.monotonic()
                 if now - last_drain > 5:
                     await stdin.drain()
                     last_drain = now
@@ -334,7 +438,8 @@ def make_app(bridge: Bridge) -> web.Application:
         return web.json_response({
             "ok": True,
             "pipelines": {d: {"running": p.running, "ready": p.ready, "error": p.error,
-                              "viewers": p.viewers, "idle_s": round(time.monotonic() - p.last_seen)}
+                              "viewers": p.viewers, "idle_s": round(time.monotonic() - p.last_seen),
+                              "dropped": p.dropped, "resyncs": p.resyncs}
                           for d, p in bridge.pipelines.items()},
         })
 

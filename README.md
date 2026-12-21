@@ -21,6 +21,8 @@ Then open `http://localhost:8080/?t=$BRIDGE_TOKEN`.
 | `YOSEE_REGION` | `DE` | account region |
 | `YOSEE_STREAM` | `1` | `1` sub, `2` main |
 | `IDLE_S` | `25` | teardown delay |
+| `LIVE_LAG_S` | `3` | behind live before frames are dropped to re-sync; `0` off |
+| `LIVE_FPS` | `15` | output frame rate |
 | `BRIDGE_TOKEN` | — | required on every request when set |
 | `MAX_STREAMS` | `4` | concurrent pipelines |
 

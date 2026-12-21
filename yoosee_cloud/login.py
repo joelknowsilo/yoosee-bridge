@@ -26,8 +26,14 @@ class LoginFailed(LoginUnavailable):
     pass
 
 
-def unique_seed(account: str) -> str:
-    return f"homeassistant-{DOMAIN}-{account.strip().lower()}"
+def unique_seed(account: str, tag: str = "") -> str:
+    # the client id is derived from this, so two services signed in with the
+    # same account must pass different tags or they take each other's session
+    # over on every sign-in
+    stem = f"homeassistant-{DOMAIN}"
+    if tag:
+        stem += f"-{tag}"
+    return f"{stem}-{account.strip().lower()}"
 
 
 def load_app_keys(override: dict | None = None, path: Path = APP_KEYS_FILE) -> AppKeys:
@@ -54,12 +60,13 @@ def _post(url: str, headers: dict[str, str], body: bytes) -> dict:
         raise LoginUnavailable(f"login request failed: {type(e).__name__}") from None
 
 
-async def account_login(keys: AppKeys, account: str, password: str, login_region: str) -> P2PAccount:
+async def account_login(keys: AppKeys, account: str, password: str, login_region: str,
+                        tag: str = "") -> P2PAccount:
     account = account.strip()
     if account.lstrip("+-").isdigit():
         raise LoginFailed("only e-mail login is supported")
     region = login_region.upper()
-    headers, body = build_login_request(keys, account, password, unique_id=phone_uuid(unique_seed(account)),
+    headers, body = build_login_request(keys, account, password, unique_id=phone_uuid(unique_seed(account, tag)),
                                         login_region=region, language=LANGUAGE, region=region, area=region)
     _LOGGER.debug("cloud sign-in, region %s", region)
     try:

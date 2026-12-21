@@ -16,7 +16,7 @@ an unviewed camera costs no CPU. **Your page must therefore expect a cold start:
 ## Access
 
 Base URL: `http://37.187.120.115:47183`
-Token: `Ftg78UEgE21MBRySe_LsoawjP9esKSTS` — required on every request except `/ping`.
+Token: `<token>` — required on every request except `/ping`.
 
 Authenticate either way:
 
@@ -48,7 +48,7 @@ hls.js is required (Safari plays HLS natively, nothing else does).
 <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
 <video id="v" muted autoplay playsinline></video>
 <script>
-  const BASE = "http://37.187.120.115:47183", TOKEN = "Ftg78UEgE21MBRySe_LsoawjP9esKSTS";
+  const BASE = "http://37.187.120.115:47183", TOKEN = "<token>";
   const id = "6030238808";
   const url = `${BASE}/cam/${id}/index.m3u8?t=${TOKEN}`;
   const v = document.getElementById("v");

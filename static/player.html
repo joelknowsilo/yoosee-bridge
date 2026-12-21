@@ -107,6 +107,9 @@ function start() {
     liveMaxLatencyDurationCount: 6,
     maxBufferLength: 4,
     backBufferLength: 4,
+    maxLiveSyncPlaybackRate: 1.4,
+    highBufferWatchdogPeriod: 2,
+    nudgeMaxRetry: 8,
     manifestLoadingTimeOut: 40000,
     manifestLoadingMaxRetry: 0,
     levelLoadingTimeOut: 20000,
@@ -131,6 +134,15 @@ function start() {
   hls.attachMedia(v);
 }
 function fail_reset() { clearTimeout(watchdog); clearTimeout(stallTimer); }
+
+// snap forward when a cut leaves the player trailing the live edge
+let lastSnap = 0;
+setInterval(() => {
+  if (!hls || document.hidden || !hls.liveSyncPosition) return;
+  if (hls.liveSyncPosition - v.currentTime > 8 && Date.now() - lastSnap > 5000) {
+    lastSnap = Date.now(); v.currentTime = hls.liveSyncPosition; v.play().catch(() => {});
+  }
+}, 2000);
 
 v.addEventListener("playing", () => { hideOverlay(); setState("live", "live"); failures = 0; retry.hidden = true; });
 v.addEventListener("waiting", () => setState("buffering", "warn"));

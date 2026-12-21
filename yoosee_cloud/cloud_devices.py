@@ -99,8 +99,9 @@ def load_device_list(account: P2PAccount, keys: AppKeys, unique_id: str, region:
     return _post(*device_list_request(account, keys, unique_id, region))
 
 
-async def fetch_device_list(account: P2PAccount, keys: AppKeys, account_name: str, region: str) -> dict:
-    uid = phone_uuid(unique_seed(account_name))
+async def fetch_device_list(account: P2PAccount, keys: AppKeys, account_name: str, region: str,
+                            tag: str = "") -> dict:
+    uid = phone_uuid(unique_seed(account_name, tag))
     try:
         response = await asyncio.to_thread(load_device_list, account, keys, uid, region)
         found = devices(response)
