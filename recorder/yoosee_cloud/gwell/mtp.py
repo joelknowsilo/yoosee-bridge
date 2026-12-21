@@ -132,6 +132,20 @@ USER_DATA_PAYLOAD_LEN = 20
 CHANNEL_PLAYBACK = 3
 SUBCMD_SWITCH_FILE = 9
 
+# The app's "user data" path is also how PTZ reaches the camera. The block is
+# the SDK's sUsrDataBlockHeaderType: the magic, a version byte, the packet type
+# (2 = PACKET_TYPE_USR_DATA), the command channel, the option, then five unused
+# words. Channel 0 is USR_CMD_PTZ_CTL; its options are the SDK's
+# USR_CMD_OPTION_PTZ_TURN_* in declaration order. One option = one motor step;
+# there is no stop, no speed and no absolute position (the app only ever turns
+# through the vendor dsa.ko MCU driver, which does the counting).
+CHANNEL_PTZ = 0
+PTZ_LEFT = 0
+PTZ_RIGHT = 1
+PTZ_UP = 2
+PTZ_DOWN = 3
+PTZ_OPTIONS = {"left": PTZ_LEFT, "right": PTZ_RIGHT, "up": PTZ_UP, "down": PTZ_DOWN}
+
 
 @dataclass(frozen=True)
 class UserData:
@@ -168,3 +182,8 @@ def parse_switch_file(ud: UserData) -> tuple[bytes, int]:
 
 def build_user_data_record(user_data: bytes, nonce: int) -> bytes:
     return build_record(TYPE_AV, user_data, user_data_flag(nonce))
+
+
+def build_ptz(option: int) -> bytes:
+    """One PTZ step: the PTZ channel's block carries no data, only the option."""
+    return build_user_data(CHANNEL_PTZ, option, b"")

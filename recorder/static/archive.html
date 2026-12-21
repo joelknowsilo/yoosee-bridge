@@ -44,6 +44,11 @@
   .status { font-size:12px; color:var(--dim); }
   .status.bad { color:var(--bad); }
   .empty { padding:24px; color:var(--dim); }
+  .pad { border-top:1px solid var(--line); padding:8px 12px; display:grid; grid-template-columns:repeat(3,44px); grid-auto-rows:34px; gap:5px; align-items:center; justify-content:start; }
+  .pad[hidden] { display:none; }
+  .pad button { padding:0; font-size:15px; user-select:none; touch-action:none; }
+  .pad button:active { background:var(--accent); border-color:var(--accent); color:#04101f; }
+  #padmsg { font-size:12px; color:var(--dim); text-align:center; white-space:nowrap; }
 </style>
 </head>
 <body>
@@ -72,6 +77,11 @@
       <div class="tl" id="tl"><div class="track"></div><div class="fill" id="fill"></div><div class="head" id="head"></div></div>
       <span class="clock" id="clock">--:--:--</span>
     </div>
+    <div class="pad" id="pad" hidden>
+      <div></div><button data-dir="up" title="Tilt up">▲</button><div></div>
+      <button data-dir="left" title="Turn left">◀</button><span id="padmsg"></span><button data-dir="right" title="Turn right">▶</button>
+      <div></div><button data-dir="down" title="Tilt down">▼</button><div></div>
+    </div>
   </section>
 </main>
 <script>
@@ -99,7 +109,9 @@ async function boot() {
     o.value = id; o.textContent = name; camEl.append(o);
   }
   camEl.dataset.days = JSON.stringify(data.days);
+  camEl.dataset.cams = JSON.stringify(Object.keys(data.cams).filter(c => c !== "combined"));
   fillDays();
+  padShow();
 }
 
 function fillDays() {
@@ -198,6 +210,41 @@ tl.addEventListener("click", e => {
 playBtn.onclick = toggle;
 camEl.onchange = fillDays;
 dayEl.onchange = loadHours;
+
+// ---- tilt -----------------------------------------------------------------
+// One request per press, repeated while held. The recorder paces the steps
+// itself (PTZ_STEP_S); the camera has no stop, no speed and no position, so a
+// press is a fixed-size nudge and the picture shows the result. The pad drives
+// the camera live, not the archive moment on screen.
+const padEl = $("pad"), padMsg = $("padmsg"), PTZ_DIRS = {};
+let hold = null, ptzBusy = false;
+
+function padShow() {
+  const cams = JSON.parse(camEl.dataset.cams || "[]");
+  padEl.hidden = !cams.includes(camEl.value);
+  padMsg.textContent = "";
+}
+function ptz(direction) {
+  if (ptzBusy) return;
+  ptzBusy = true;
+  fetch(q(`/cam/${encodeURIComponent(camEl.value)}/ptz?dir=${direction}&steps=1`), { method: "POST" })
+    .then(r => { if (!r.ok) throw new Error(r.status === 503 ? "camera offline" : "PTZ failed"); padMsg.textContent = ""; })
+    .catch(e => { padMsg.textContent = e.message; })
+    .finally(() => { ptzBusy = false; });
+}
+for (const b of padEl.querySelectorAll("button[data-dir]")) {
+  const d = b.dataset.dir;
+  b.addEventListener("pointerdown", e => {
+    e.preventDefault();
+    b.setPointerCapture(e.pointerId);
+    if (hold) clearInterval(hold);
+    ptz(d);
+    hold = setInterval(() => ptz(d), 380);
+  });
+  for (const ev of ["pointerup", "pointercancel"]) b.addEventListener(ev, () => { clearInterval(hold); hold = null; });
+}
+camEl.addEventListener("change", padShow);
+
 boot();
 </script>
 </body>

@@ -164,6 +164,18 @@ class IotCall:
                     yield item
                     last += time.monotonic() - paused
 
+    def ptz(self, direction: str) -> None:
+        """Nudge the camera's pan/tilt one step.
+
+        Rides the media channel of the live call we already hold, exactly as the
+        app does after a swipe: a user-data block (PTZ channel, direction
+        option) in a TYPE_AV record, encrypted with the call's MTP key. Nothing
+        is acknowledged, so this returns as soon as the record is queued.
+        """
+        option = iot_media.PTZ_OPTIONS[direction.lower()]
+        nonce = os.urandom(1)[0] & 0x0F
+        self._data.send(iot_media.build_user_data_record(iot_media.build_ptz(option), nonce))
+
     async def close(self) -> None:
         _LOGGER.debug("call ended while %s: %d packets, control acked %d, camera start %s, %d bytes, stream v%d, %d skipped",
                       self._step, self._packets, self._control.snd_una, self._camera_started, self._received,

@@ -7,6 +7,10 @@ from .av import MAGIC as V1_MAGIC
 from .av import AudioUnit, VideoUnit, is_keyframe
 from .crypto import RC5
 from .iot_playback import MSG, Message, parse_msg
+from .mtp import (  # re-exported: the PTZ constants belong with this module
+    CHANNEL_PTZ, PTZ_DOWN, PTZ_LEFT, PTZ_OPTIONS, PTZ_RIGHT, PTZ_UP,
+    build_ptz, build_user_data, build_user_data_record, build_record,
+)
 
 
 MTP_MAGIC = b"\xc0"

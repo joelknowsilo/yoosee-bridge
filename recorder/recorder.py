@@ -33,6 +33,7 @@ from aiohttp import web
 from yoosee_cloud.gwell.av import AudioUnit
 from yoosee_cloud.gwell.fmp4 import split_nals
 from yoosee_cloud.gwell import iot_call as _iot_call
+from yoosee_cloud.gwell import iot_media
 from yoosee_cloud.gwell.iot_call import IotCall
 
 from cloud import SessionLink, log
@@ -116,6 +117,8 @@ RETRY_S = float(os.environ.get("RETRY_S", "5"))
 PRUNE_EVERY_S = float(os.environ.get("PRUNE_EVERY_S", "600"))
 QUOTA_EVERY_S = float(os.environ.get("QUOTA_EVERY_S", "120"))
 MOVE_EVERY_S = 1.0
+# gap between queued PTZ steps (the motor MCU and the app both pace themselves)
+PTZ_STEP_S = float(os.environ.get("PTZ_STEP_S", "0.35"))
 SEGMENT_IDLE_S = 3.0  # a staging file this old is complete
 TOKEN = os.environ.get("BRIDGE_TOKEN", "")
 PORT = int(os.environ.get("PORT", "47184"))
@@ -515,6 +518,7 @@ class Camera:
     name: str
     task: asyncio.Task | None = None
     pipe: Pipeline | None = None
+    call: IotCall | None = None       # the live call, while the camera is connected
     started_at: float = field(default_factory=time.monotonic)
     last_view: float = 0.0
     units: int = 0
@@ -718,6 +722,7 @@ class Recorder:
             via = ""
         log(f"{cam.device_id}: camera answered{via}")
         cam.error = None
+        cam.call = call           # PTZ may use it until the call ends
         try:
             await self._pump(cam, call)
         finally:
@@ -725,6 +730,8 @@ class Recorder:
                 await call.close()
             except Exception:
                 pass
+            if cam.call is call:
+                cam.call = None
 
     async def _pump(self, cam: Camera, call: IotCall) -> None:
         pipe = cam.pipe
@@ -1074,6 +1081,11 @@ class Recorder:
                         p.unlink(missing_ok=True)
 
     # ---- http -----------------------------------------------------------
+    def call_for(self, device_id: int) -> IotCall | None:
+        """The live call currently feeding a camera, if it is up."""
+        cam = self.cameras.get(device_id)
+        return cam.call if cam and cam.call and not cam.call._failed.done() else None
+
     def guarded(self, request: web.Request) -> None:
         if not TOKEN:
             return
@@ -1334,6 +1346,44 @@ def make_app(rec: Recorder) -> web.Application:
             raise web.HTTPNotFound(text="segment gone")
         return web.FileResponse(path, headers={
             "Content-Type": "video/mp2t", "Cache-Control": "no-store"})
+
+    # ---- ptz ------------------------------------------------------------
+    @routes.post("/cam/{device_id}/ptz")
+    async def ptz(request: web.Request) -> web.Response:
+        """Turn the camera one step: ?dir=left|right|up|down, ?steps=<1..30>.
+
+        The camera's app swipes one step at a time and the motor MCU needs a
+        gap between them; steps are queued through the live call's KCP channel
+        with PTZ_STEP_S between them, so a held button pans smoothly instead of
+        firing a burst the camera collapses. Only the direction options exist:
+        no speed, no stop, no absolute position, no presets."""
+        rec.guarded(request)
+        device_id = request.match_info["device_id"]
+        if device_id == COMBINED:
+            raise web.HTTPNotFound(text="combined has no motor")
+        try:
+            device_id = int(device_id)
+        except ValueError:
+            raise web.HTTPNotFound(text="unknown camera")
+        if device_id not in rec.cameras:
+            raise web.HTTPNotFound(text="unknown camera")
+        direction = request.query.get("dir", "").lower()
+        if direction not in iot_media.PTZ_OPTIONS:
+            raise web.HTTPBadRequest(text="dir must be left, right, up or down")
+        try:
+            steps = max(1, min(int(request.query.get("steps", "1")), 30))
+        except ValueError:
+            raise web.HTTPBadRequest(text="steps must be a number")
+        call = rec.call_for(device_id)
+        if not call:
+            raise web.HTTPServiceUnavailable(text="camera not connected")
+        for i in range(steps):
+            if call is not rec.call_for(device_id):
+                break
+            call.ptz(direction)
+            if i + 1 < steps:
+                await asyncio.sleep(PTZ_STEP_S)
+        return web.json_response({"dir": direction, "steps": steps})
 
     @routes.get("/archive/api/at")
     async def api_at(request: web.Request) -> web.Response:

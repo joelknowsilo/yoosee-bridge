@@ -151,6 +151,38 @@ Playback details:
 
 ---
 
+## 2b. Tilt / pan
+
+Both cameras are motorised. One endpoint, on the live connection the recorder
+already holds for the camera (it does **not** work on `combined` and does not
+depend on a live player being open):
+
+```
+POST /cam/{id}/ptz?dir=left|right|up|down&steps=1..30
+     -> {"dir":"left","steps":1}
+```
+
+One step is one small nudge. There is no stop, no speed and no absolute
+position (the firmware only offers four directions), so a held button must
+repeat requests rather than send a continuous move.
+
+- **Hold to pan:** on pointerdown send `steps=1`, then repeat every ~0.4 s
+  while held; stop on pointerup/cancel. Do not send more than one request at a
+  time — `fetch` a new one only when the previous returned (~20-60 ms).
+  Alternatively send `steps=8` for a bigger jump per click; the recorder paces
+  those itself at `PTZ_STEP_S` (0.35 s) and the response only arrives after the
+  last one, so keep the button disabled meanwhile.
+- Direction is in **camera** frame after the mount: the app's swipe up tilts
+  down (it inverts); test on the real view and label accordingly. Our page uses
+  arrows, so `up`/`down` follow the picture, i.e. pressing ▲ tilts the view up.
+- Writes do not disturb the stream, but the picture lags the command by the
+  live latency — don't echo the move, show the video.
+- `503` = camera not connected right now (recorder reconnecting); allow retry.
+  `400` = bad `dir`, `404` = unknown camera.
+- Show the pad only for a real camera id; hide it for `combined`.
+
+---
+
 ## 3. Errors
 
 | code | meaning | do |
@@ -159,6 +191,8 @@ Playback details:
 | `503` | live rendition restarting | retry with backoff, show "starting" |
 | `404` on `api/at` | nothing recorded then | step to the next hour |
 | `404` on a `.ts` | segment already rotated out | re-fetch the playlist |
+| `503` on `ptz` | camera not connected | retry with backoff, say so on the pad |
+| `400` on `ptz` | bad `dir` | send one of the four exact names |
 
 ## 4. Layout notes
 
