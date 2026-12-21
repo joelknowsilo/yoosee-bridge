@@ -82,6 +82,10 @@ LOW_FPS = int(os.environ.get("LIVE_LOW_FPS", "10"))      # frame rate of the low
 # WebRTC: the 640 px live rung is also published (same encode, via the tee
 # muxer) to a local MediaMTX, which serves it over WebRTC (WHEP). Empty = off.
 WEBRTC_UDP_BASE = int(os.environ.get("WEBRTC_UDP_BASE", "0") or 0)   # 0 = WebRTC off
+# "transcode": live H.264 made here (HLS ladder + WebRTC feed).
+# "relay": the camera's own HEVC is copied (no live encode here) to MediaMTX on
+# WEBRTC_UDP_BASE+i, from where an on-demand transcoder elsewhere pulls it.
+LIVE_MODE = os.environ.get("LIVE_MODE", "transcode")
 
 
 def webrtc_port(device_id: int) -> int | None:
@@ -269,9 +273,12 @@ def silence_frame() -> bytes:
 class Pipeline:
     """One camera's ffmpeg: started once, fed across camera reconnects."""
 
-    def __init__(self, cam: "Camera", build) -> None:
-        self.cam, self.build = cam, build
+    def __init__(self, cam: "Camera", build, relay_build=None) -> None:
+        self.cam, self.build, self.relay_build = cam, build, relay_build
         self.proc: asyncio.subprocess.Process | None = None
+        self.relay: asyncio.subprocess.Process | None = None   # LIVE_MODE=relay: copy-only live feed
+        self.rvw: PipeWriter | None = None
+        self.raw: PipeWriter | None = None
         self.vw: PipeWriter | None = None
         self.aw: PipeWriter | None = None
         self.key: bytes | None = None          # last keyframe, replayed while the camera is silent
@@ -280,6 +287,7 @@ class Pipeline:
         self.key_at = 0.0                      # last keyframe from the camera
         self.gaps: list[float] = []            # recent keyframe intervals (s)
         self.refed = 0.0
+        self.refed_relay = 0.0
         self.tasks: list[asyncio.Task] = []
         self.dead_reason = ""
 
@@ -287,7 +295,7 @@ class Pipeline:
         cid = self.cam.device_id
         stage = STAGE / str(cid)
         stage.mkdir(parents=True, exist_ok=True)
-        live = LIVE_ROOT / str(cid) if LIVE else None
+        live = LIVE_ROOT / str(cid) if LIVE and LIVE_MODE != "relay" else None
         if live:
             shutil.rmtree(live, ignore_errors=True)
             for i in range(len(LIVE_LADDER)):
@@ -310,7 +318,7 @@ class Pipeline:
             self.proc = await asyncio.create_subprocess_exec(
                 *self.build(stage, live, vfd[0], afd[0] if afd else None, t0_us, webrtc_port(cid)),
                 pass_fds=theirs, stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         except Exception:
             for fd in ours:
                 os.close(fd)
@@ -321,10 +329,51 @@ class Pipeline:
         self.vw = PipeWriter(vfd[1], True)
         self.aw = PipeWriter(afd[1], False) if afd else None
         self.fed = time.monotonic()
-        self.tasks = [asyncio.create_task(self._drain()), asyncio.create_task(self._keepalive())]
+        self.progress_at = time.monotonic()
+        self.tasks = [asyncio.create_task(self._drain()), asyncio.create_task(self._keepalive()),
+                      asyncio.create_task(self._progress())]
         if self.aw:
             self.tasks.append(asyncio.create_task(self._fill_audio()))
         log(f"{cid}: ffmpeg started")
+        await self._start_relay()
+
+    async def _start_relay(self) -> None:
+        """LIVE_MODE=relay: (re)start the copy-only live feed next to the archive ffmpeg."""
+        port = webrtc_port(self.cam.device_id)
+        if LIVE_MODE != "relay" or not port or not self.relay_build:
+            return
+        for w in (self.rvw, self.raw):
+            if w:
+                try:
+                    os.close(w.fd)
+                except OSError:
+                    pass
+        self.rvw = self.raw = None
+        vfd = os.pipe()
+        afd = os.pipe() if AUDIO else None
+        ours = [vfd[1]] + ([afd[1]] if afd else [])
+        theirs = (vfd[0],) + ((afd[0],) if afd else ())
+        for fd in ours:
+            os.set_blocking(fd, False)
+        try:
+            self.relay = await asyncio.create_subprocess_exec(
+                *self.relay_build(vfd[0], afd[0] if afd else None, int(time.time()), port),
+                pass_fds=theirs, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        except Exception as e:
+            for fd in ours:
+                os.close(fd)
+            log(f"{self.cam.device_id}: relay not started: {e}")
+            self.relay = None
+            return
+        finally:
+            for fd in theirs:
+                os.close(fd)
+        self.rvw = PipeWriter(vfd[1], True)
+        self.rvw.resync = True                 # a fresh relay starts on a keyframe
+        self.raw = PipeWriter(afd[1], False) if afd else None
+        self.tasks.append(asyncio.create_task(self._drain(self.relay, "relay")))
+        log(f"{self.cam.device_id}: relay started (udp {port})")
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.returncode is None and not self.dead_reason
@@ -343,15 +392,18 @@ class Pipeline:
             self.key_at = now
             self.key = data
         self.fed = time.monotonic()
-        if self.vw:
-            self.vw.write(data, keyframe)
-        if self.aw:
-            self.aw.flush()
+        for w in (self.vw, self.rvw):
+            if w:
+                w.write(data, keyframe)
+        for w in (self.aw, self.raw):
+            if w:
+                w.flush()
 
     def audio(self, frame: bytes) -> None:
         self.heard = time.monotonic()
-        if self.aw:
-            self.aw.write(frame)
+        for w in (self.aw, self.raw):
+            if w:
+                w.write(frame)
 
     async def _fill_audio(self) -> None:
         """Feed silence in real time whenever the camera sends no sound.
@@ -370,8 +422,10 @@ class Pipeline:
             now = time.monotonic()
             if now - due > 1:            # fell behind (event loop busy): don't burst
                 due = now
-            if now - self.heard > 0.3 and self.aw:
-                self.aw.write(frame)
+            if now - self.heard > 0.3:
+                for w in (self.aw, self.raw):
+                    if w:
+                        w.write(frame)
 
     def report(self) -> None:
         lost = (self.vw.dropped if self.vw else 0, self.aw.dropped if self.aw else 0)
@@ -385,45 +439,62 @@ class Pipeline:
     async def _keepalive(self) -> None:
         """Camera silent (reconnecting): replay the last keyframe once a second,
         and check that ffmpeg is still writing at all."""
-        live0 = LIVE_ROOT / str(self.cam.device_id) / "0" / "index.m3u8"
-        stage = STAGE / str(self.cam.device_id)
         while self.alive():
             await asyncio.sleep(0.5)
             now = time.monotonic()
             if now - self.fed > HOLD_AFTER_S and self.key and now - self.refed >= 1.0 and self.vw:
                 self.refed = now
-                self.vw.flush()
-                if not self.vw.queue:
-                    self.vw.write(self.key, True)
-            # ffmpeg alive but not producing anything: restart it
-            newest = 0.0
-            try:
-                newest = (live0 if LIVE else max(stage.iterdir(), key=lambda p: p.stat().st_mtime)).stat().st_mtime
-            except (OSError, ValueError):
-                pass
-            if newest and time.time() - newest > STALL_S and time.monotonic() - self.fed < STALL_S:
-                self.dead_reason = f"wrote nothing for {STALL_S:g} s"
+                for w in (self.vw, self.rvw):
+                    if w:
+                        w.flush()
+                        if not w.queue:
+                            w.write(self.key, True)
+            # the relay died (it is only the live feed): start a new one
+            if self.relay and self.relay.returncode is not None and now - self.refed_relay > 5:
+                self.refed_relay = now
+                log(f"{self.cam.device_id}: relay exited ({self.relay.returncode}), restarting it")
+                await self._start_relay()
+            # ffmpeg alive but its output clock stands still: restart it
+            if now - self.progress_at > STALL_S and now - self.fed < STALL_S:
+                self.dead_reason = f"made no progress for {STALL_S:g} s"
                 log(f"{self.cam.device_id}: ffmpeg {self.dead_reason}")
                 return
 
-    async def _drain(self) -> None:
-        assert self.proc and self.proc.stderr
-        async for line in self.proc.stderr:
+    async def _progress(self) -> None:
+        """ffmpeg's -progress report: note when its output time moves on."""
+        assert self.proc and self.proc.stdout
+        last = None
+        async for line in self.proc.stdout:
+            if line.startswith(b"out_time_us="):
+                if line != last:
+                    last = line
+                    self.progress_at = time.monotonic()
+
+    async def _drain(self, proc=None, what: str = "ffmpeg") -> None:
+        proc = proc or self.proc
+        assert proc and proc.stderr
+        async for line in proc.stderr:
             text = line.decode(errors="replace").strip()
             # decoder chatter after a reconnect is expected; keep the log readable
             if text and not any(x in text for x in NOISE):
-                log(f"{self.cam.device_id} ffmpeg: {text[:200]}")
+                log(f"{self.cam.device_id} {what}: {text[:200]}")
 
     async def stop(self) -> None:
         for t in self.tasks:
             t.cancel()
-        for w in (self.vw, self.aw):
+        for w in (self.vw, self.aw, self.rvw, self.raw):
             if w:
                 try:
                     os.close(w.fd)
                 except OSError:
                     pass
-        self.vw = self.aw = None
+        self.vw = self.aw = self.rvw = self.raw = None
+        relay, self.relay = self.relay, None
+        if relay and relay.returncode is None:
+            try:
+                await asyncio.wait_for(relay.wait(), 3)
+            except asyncio.TimeoutError:
+                relay.kill()
         proc = self.proc
         if proc and proc.returncode is None:
             # inputs closed: ffmpeg works through what it still has queued,
@@ -517,12 +588,13 @@ class Recorder:
         if cam.pipe:
             log(f"{cam.device_id}: ffmpeg {cam.pipe.why_dead()}, starting a new one")
             await cam.pipe.stop()
-        cam.pipe = Pipeline(cam, self._ffmpeg_args)
+        cam.pipe = Pipeline(cam, self._ffmpeg_args, self._relay_args)
         await cam.pipe.start()
 
     def _ffmpeg_args(self, out: Path, live: Path | None, vfd: int, afd: int | None, t0_us: int,
                      rtc_port: int | None) -> list[str]:
         gop = int(float(FPS)) * SEGMENT_S
+        relay = LIVE_MODE == "relay"          # live leaves via the separate relay process
         clock = f"(RTCTIME-{t0_us})/(TB*1000000)"
         args = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin",
                 # keep our wall-clock stamps as they are (ffmpeg would shift the
@@ -540,7 +612,9 @@ class Recorder:
                 "-f", "hevc", "-i", f"pipe:{vfd}"]
         if afd is not None:
             args += ["-probesize", "4096", "-analyzeduration", "0", "-f", "aac", "-i", f"pipe:{afd}"]
-        rungs = LIVE_LADDER if LIVE and live is not None else []
+        # ffmpeg reports progress every few seconds: the watchdog's signal
+        args[1:1] = ["-progress", "pipe:1", "-stats_period", "5"]
+        rungs = LIVE_LADDER if LIVE and live is not None and not relay else []
         rtc = bool(rungs) and rtc_port is not None
         vouts = [f"[v{i}]" for i in range(len(rungs))] + ["[va]"]
         chains = [f"[0:v]setpts={clock},split={len(vouts)}" + "".join(f"[s{i}]" for i in range(len(vouts)))]
@@ -615,6 +689,22 @@ class Recorder:
                  "-segment_list_size", "30",
                  "-reset_timestamps", "1", str(out / f"p{t0_us // 1_000_000}-%06d.ts")]
         return args
+
+    @staticmethod
+    def _relay_args(vfd: int, afd: int | None, t0: int, port: int) -> list[str]:
+        """The camera's own HEVC and AAC, copied (no decode, no encode), MPEG-TS
+        over local UDP to MediaMTX, from where the on-demand live transcoder
+        pulls it. Its own process: sharing the archive ffmpeg, the decode
+        path held the copy output back. Packets are stamped on arrival."""
+        stamp = ["-use_wallclock_as_timestamps", "1", "-analyzeduration", "0"]
+        args = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-copyts",
+                *stamp, "-probesize", "512k", "-fpsprobesize", "0", "-f", "hevc", "-i", f"pipe:{vfd}"]
+        if afd is not None:
+            args += [*stamp, "-probesize", "4096", "-f", "aac", "-i", f"pipe:{afd}"]
+        args += ["-map", "0:v"] + (["-map", "1:a"] if afd is not None else []) + ["-c", "copy",
+                 "-bsf:v", f"setts=ts=TS-{t0}/TB"] + (["-bsf:a", f"setts=ts=TS-{t0}/TB"] if afd is not None else [])
+        return args + ["-max_interleave_delta", "0", "-flush_packets", "1", "-f", "mpegts",
+                       f"udp://127.0.0.1:{port}?pkt_size=1316"]
 
     async def _capture(self, cam: Camera) -> None:
         session = await self.link.get()

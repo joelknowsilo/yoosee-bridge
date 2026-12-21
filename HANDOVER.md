@@ -57,7 +57,7 @@ only copy of the vendored protocol code (MIT, from ha-yoosee).
 
 ---
 
-## 3. State (2026-12-21, evening update)
+## 3. State (2026-12-21, live moved to Railway `camlive`)
 
 How it works now:
 
@@ -76,11 +76,26 @@ How it works now:
 - **Composite** is built per wall-clock minute by decoding each camera's
   covering pieces and trimming the exact window (never `-ss`: a piece has a
   single keyframe), then a copy pass to interleave. Runs at nice 19.
-- **WebRTC:** rung 0 is tee'd as MPEG-TS over local UDP (`WEBRTC_UDP_BASE`,
-  47190+) to MediaMTX (`~/yoosee-recorder/mediamtx`, unit
-  `yoosee-mediamtx`), WHEP on :47185, media :47186 UDP + ICE-TCP. Readers
-  log in as `viewer` / BRIDGE_TOKEN (sha256 in the generated config).
-  The website relays the WHEP offer; HLS stays as the fallback.
+- **Live (since 2026-12-21, `LIVE_MODE=relay` in `.env`):** the recorder no
+  longer encodes live. Per camera a separate copy-only ffmpeg (the relay
+  process, restarted on its own if it dies) sends the camera's own HEVC + AAC
+  as MPEG-TS over local UDP (47190, 47191) to MediaMTX (`~/yoosee-recorder/mediamtx`,
+  unit `yoosee-mediamtx`), which serves it over RTSPS (TLS, self-signed) on
+  public :47188, user `relay` / `RELAY_PASS` (in `.env`). The old WHEP on
+  :47185/:47186 and the recorder's live HLS are off in this mode.
+  The browser-facing transcode runs **on demand** in the Railway service
+  `camlive` (Singapore, code in the website repo `camlive/`): when someone
+  watches, it pulls RTSPS from here and publishes H.264 (1 s GOP) + Opus + AAC,
+  WHEP on :8889 (ICE-TCP only, via a Railway TCP proxy) and HLS on :8888;
+  it stops ~3 min after the last viewer. The website (`cams.py`, env
+  `CAM_LIVE_URL`, `CAM_LIVE_ICE`, `LIVE_PASS`) relays WHEP and HLS.
+  `LIVE_MODE=transcode` (re-run `deploy.sh`) brings back the old local live
+  encode + WHEP on :47185 as the fallback; unset `CAM_LIVE_URL` on the website
+  with it.
+  MediaMTX's MPEG-TS sources lock their tracks to the first stream they see,
+  so `deploy.sh` restarts MediaMTX after the recorder.
+- The ffmpeg watchdog is progress-based (restarts an ffmpeg whose
+  `-progress` output stops advancing).
 - **CPU:** RC5 decrypt vectorised with numpy (pinned <2.3: newer wheels need
   glibc 2.28, the box has 2.23); 400 px rung at 10 fps with fast_bilinear;
   minimal input probing (`-analyzeduration 0` still means 5 s for raw

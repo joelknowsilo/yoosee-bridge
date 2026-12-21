@@ -84,7 +84,7 @@ if [ ! -x "$MTX_DIR/mediamtx" ]; then
   f="mediamtx_${MTX_VERSION}_linux_amd64.tar.gz"
   curl -fsSL -o "$MTX_DIR/$f" "https://github.com/bluenviron/mediamtx/releases/download/$MTX_VERSION/$f"
   curl -fsSL -o "$MTX_DIR/sums" "https://github.com/bluenviron/mediamtx/releases/download/$MTX_VERSION/checksums.sha256"
-  (cd "$MTX_DIR" && grep " $f\$" sums | sha256sum -c - && tar xzf "$f" mediamtx)
+  (cd "$MTX_DIR" && grep "[ *]$f\$" sums | sha256sum -c - && tar xzf "$f" mediamtx)
 fi
 sed -i '/^WEBRTC_RTSP=/d' "$APP_DIR/.env"
 grep -q '^WEBRTC_UDP_BASE=' "$APP_DIR/.env" || echo "WEBRTC_UDP_BASE=47190" >> "$APP_DIR/.env"
@@ -94,7 +94,48 @@ import recorder
 for d, _ in recorder.CAMERAS:
     print(f"  \"{d}\":\n    source: udp+mpegts://127.0.0.1:{recorder.webrtc_port(d)}")')"
 TOKEN_HASH="$(grep '^BRIDGE_TOKEN=' "$APP_DIR/.env" | cut -d= -f2- | tr -d '\n' | sha256sum | cut -d' ' -f1 | xxd -r -p | base64)"
+LIVE_MODE="$(grep '^LIVE_MODE=' "$APP_DIR/.env" | cut -d= -f2- || true)"
 umask 077
+if [ "$LIVE_MODE" = "relay" ]; then
+  # relay mode: no live encoding here. MediaMTX holds each camera's own HEVC +
+  # AAC and hands it, over RTSPS (TLS) with user "relay", to the on-demand
+  # transcoder (Railway service camlive). RELAY_PASS must be in .env.
+  RELAY_HASH="$(grep '^RELAY_PASS=' "$APP_DIR/.env" | cut -d= -f2- | tr -d '\n' | sha256sum | cut -d' ' -f1 | xxd -r -p | base64)"
+  grep -q '^RELAY_PASS=.' "$APP_DIR/.env" || die "LIVE_MODE=relay needs RELAY_PASS in $APP_DIR/.env"
+  if [ ! -s "$MTX_DIR/relay.crt" ]; then
+    say "self-signed TLS certificate for RTSPS"
+    openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=camrelay -days 3650 \
+      -keyout "$MTX_DIR/relay.key" -out "$MTX_DIR/relay.crt" 2>/dev/null
+  fi
+  cat > "$MTX_DIR/mediamtx.yml" <<MTX
+logLevel: info
+logDestinations: [file]
+logFile: $HOME/yoosee-recorder/mediamtx.log
+readTimeout: 30s
+authMethod: internal
+authInternalUsers:
+- user: relay
+  pass: sha256:$RELAY_HASH
+  permissions: [{action: read}]
+api: false
+metrics: false
+pprof: false
+playback: false
+rtmp: false
+hls: false
+srt: false
+webrtc: false
+moq: false
+rtsp: true
+rtspTransports: [tcp]
+rtspEncryption: "strict"
+rtspsAddress: :47188
+rtspServerKey: $MTX_DIR/relay.key
+rtspServerCert: $MTX_DIR/relay.crt
+paths:
+$MTX_PATHS
+MTX
+else
 cat > "$MTX_DIR/mediamtx.yml" <<MTX
 logLevel: info
 logDestinations: [file]
@@ -122,6 +163,7 @@ webrtcAdditionalHosts: [$PUBLIC_IP]
 paths:
 $MTX_PATHS
 MTX
+fi
 umask 022
 mkdir -p "$HOME/.config/systemd/user"
 cat > "$HOME/.config/systemd/user/yoosee-mediamtx.service" <<UNIT
@@ -165,6 +207,11 @@ UNIT
 systemctl --user daemon-reload
 systemctl --user enable $SERVICE
 systemctl --user restart $SERVICE
+# MediaMTX's MPEG-TS sources lock their track list to the first PMT they see.
+# Restart it once the recorder is back so it picks up the new stream (on a
+# transcode->relay switch it otherwise keeps H264/Opus and drops HEVC/AAC).
+sleep 5
+systemctl --user restart yoosee-mediamtx
 
 say "waiting for health"
 for _ in $(seq 1 40); do

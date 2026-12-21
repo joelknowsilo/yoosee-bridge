@@ -19,6 +19,16 @@ Files recorded before 2026-12-21 ~08:00 CET may have no audio track. Browsers
 block sound until the user interacts, so start players muted and offer an
 unmute control.
 
+> **2026-12-21: live has moved.** The recorder now runs `LIVE_MODE=relay`:
+> the HLS ladder in §1 and the WHEP endpoint on :47185 in §1b are **off**.
+> Live is served by the Railway service `camlive`, which transcodes on demand
+> from the recorder's RTSPS relay (:47188, user `relay`). Browsers reach it only
+> through the website: `/api/desk/cam/{id}/whep` (WHEP, H.264 + Opus, media over
+> ICE-TCP) and `/api/desk/cam/{id}/index.m3u8` (HLS, H.264 640x720 + AAC,
+> 1 s segments). The first request starts the transcoder (a few seconds);
+> it stops ~3 min after the last viewer. §1/§1b below describe
+> `LIVE_MODE=transcode`, the fallback. Archive (§2 onwards) is unchanged.
+
 ---
 
 ## 1. Live
