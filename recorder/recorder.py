@@ -277,6 +277,8 @@ class Pipeline:
         self.key: bytes | None = None          # last keyframe, replayed while the camera is silent
         self.fed = time.monotonic()            # last real video unit
         self.heard = 0.0                       # last real audio frame
+        self.key_at = 0.0                      # last keyframe from the camera
+        self.gaps: list[float] = []            # recent keyframe intervals (s)
         self.refed = 0.0
         self.tasks: list[asyncio.Task] = []
         self.dead_reason = ""
@@ -334,6 +336,11 @@ class Pipeline:
 
     def video(self, data: bytes, keyframe: bool) -> None:
         if keyframe:
+            now = time.monotonic()
+            if self.key_at:
+                self.gaps.append(now - self.key_at)
+                del self.gaps[:-20]
+            self.key_at = now
             self.key = data
         self.fed = time.monotonic()
         if self.vw:
@@ -1276,7 +1283,10 @@ def make_app(rec: Recorder) -> web.Application:
                          "error": c.error, "uptime_s": round(time.monotonic() - c.started_at),
                          "ffmpeg": bool(c.pipe and c.pipe.alive()),
                          # seconds since the camera last sent a picture (live shows a frozen frame meanwhile)
-                         "picture_age_s": round(time.monotonic() - c.pipe.fed, 1) if c.pipe else None}
+                         "picture_age_s": round(time.monotonic() - c.pipe.fed, 1) if c.pipe else None,
+                         # the camera's own keyframe interval (median of the last 20)
+                         "keyframe_every_s": round(sorted(c.pipe.gaps)[len(c.pipe.gaps) // 2], 1)
+                         if c.pipe and c.pipe.gaps else None}
                      for d, c in rec.cameras.items()},
         })
 
