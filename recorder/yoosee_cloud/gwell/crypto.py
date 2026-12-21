@@ -25,6 +25,13 @@ def _rotr(x: int, n: int) -> int:
     return ((x >> n) | (x << (32 - n))) & _M if n else x
 
 
+try:
+    import numpy as _np
+except ImportError:          # pure Python fallback (slow on the video stream)
+    _np = None
+_NP_MIN_BLOCKS = 16
+
+
 class RC5:
 
     __slots__ = ("rounds", "_s")
@@ -80,9 +87,39 @@ class RC5:
         return bytes(out)
 
     def decrypt_ecb(self, data: bytes) -> bytes:
+        n = len(data) // 8
+        if _np is not None and n >= _NP_MIN_BLOCKS:
+            return self._decrypt_ecb_np(data, n)
         out = bytearray(data)
-        self._apply(out, 0, len(data) // 8, self.decrypt_block)
+        self._apply(out, 0, n, self.decrypt_block)
         return bytes(out)
+
+    def _decrypt_ecb_np(self, data: bytes, n: int) -> bytes:
+        """decrypt_ecb for many blocks at once (ECB blocks are independent).
+
+        The video stream is decrypted here, and block by block in Python this
+        was most of the recorder's CPU. uint64 lanes keep the 32-bit
+        arithmetic and the variable rotations exact (a rotate by 0 included)."""
+        np = _np
+        words = np.frombuffer(data, dtype="<u4", count=2 * n).astype(np.uint64)
+        a, b = words[0::2].copy(), words[1::2].copy()
+        m = np.uint64(_M)
+        s = self._s
+        k32 = np.uint64(32)
+        k31 = np.uint64(31)
+        for i in range(self.rounds, 0, -1):
+            x = (b - np.uint64(s[2 * i + 1])) & m
+            r = a & k31
+            b = (((x >> r) | (x << (k32 - r))) & m) ^ a
+            x = (a - np.uint64(s[2 * i])) & m
+            r = b & k31
+            a = (((x >> r) | (x << (k32 - r))) & m) ^ b
+        b = (b - np.uint64(s[1])) & m
+        a = (a - np.uint64(s[0])) & m
+        out = np.empty(2 * n, dtype="<u4")
+        out[0::2] = a
+        out[1::2] = b
+        return out.tobytes() + bytes(data[8 * n:])
 
 
 _BASE = RC5(GUTE_BASE_KEY)

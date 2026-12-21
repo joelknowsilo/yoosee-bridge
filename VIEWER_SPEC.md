@@ -72,6 +72,32 @@ Rules:
 
 ---
 
+### 1b. Live over WebRTC (preferred)
+
+The 640 px rung is also served over WebRTC by MediaMTX next to the recorder
+(same encode, no extra transcode): about 1 s behind live instead of ~4 s, and
+it recovers within a second after a hiccup.
+
+```
+POST http://<host>:47185/{id}/whep      WHEP: body = SDP offer (application/sdp)
+     Authorization: Basic base64("viewer:" + token)     -> 201, body = SDP answer
+```
+
+- Send a complete (non-trickle) offer: create a recvonly video + audio
+  transceiver, `setLocalDescription`, wait for ICE gathering to finish
+  (cap ~2.5 s), then POST `localDescription.sdp`.
+- Media comes from the recorder's public IP on port 47186, UDP, with ICE-TCP
+  on the same port for networks that block UDP. No TURN server is needed.
+- Audio is Opus mono, video H.264 constrained baseline, 15 fps.
+- 404 = that camera's stream is not up right now (recorder restarting); retry.
+- Keep the token server-side: proxy the POST (the page's own backend adds the
+  Basic header). Only the SDP passes through the proxy, the media does not.
+- There is one rung only: on a weak connection fall back to the HLS ladder
+  (e.g. no picture within ~9 s, or two failed attempts).
+- `video.currentTime` keeps running on a MediaStream even without pictures:
+  detect a frozen camera with `requestVideoFrameCallback`, or `/ping`
+  `picture_age_s`.
+
 ## 2. Archive
 
 Recorded as 60 s MPEG-TS segments in a dated tree, kept 30 days. Served as
@@ -128,6 +154,10 @@ Live tiles and the archive viewer can share one page, but keep them separate
 components: live wants an always-connected hls.js instance per camera, archive
 wants a seek-able `<video>` with a manifest queue. Do not reuse one `<video>`
 for both.
+
+A silent camera does not leave a hole any more: while it reconnects, its last
+picture is repeated (live and archive), so recordings run on without gaps and
+`/ping` shows `picture_age_s` growing.
 
 For a multi-camera wall use `combined` from the archive and the individual
 `/cam/{id}` live streams — do not stack two live players of the same camera.

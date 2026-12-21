@@ -70,6 +70,79 @@ exec "$APP_DIR/.venv/bin/python" "$APP_DIR/recorder.py" >> "$HOME/yoosee-recorde
 RUN
 chmod +x "$APP_DIR/run.sh"
 
+# ---- WebRTC (MediaMTX) ----------------------------------------------------
+# Live over WebRTC: ffmpeg publishes the 640 px rung to MediaMTX on loopback,
+# browsers fetch it via WHEP (:47185, signalling) and media on :47186 (UDP,
+# with ICE-TCP on the same port for networks that block UDP). Readers need
+# user "viewer" with BRIDGE_TOKEN as password; publishing is loopback only.
+MTX_DIR="$HOME/yoosee-recorder/mediamtx"
+MTX_VERSION="${MTX_VERSION:-v1.22.1}"
+PUBLIC_IP="${PUBLIC_IP:-$(curl -4fsS https://api.ipify.org || true)}"
+if [ ! -x "$MTX_DIR/mediamtx" ]; then
+  say "fetching MediaMTX $MTX_VERSION"
+  mkdir -p "$MTX_DIR"
+  f="mediamtx_${MTX_VERSION}_linux_amd64.tar.gz"
+  curl -fsSL -o "$MTX_DIR/$f" "https://github.com/bluenviron/mediamtx/releases/download/$MTX_VERSION/$f"
+  curl -fsSL -o "$MTX_DIR/sums" "https://github.com/bluenviron/mediamtx/releases/download/$MTX_VERSION/checksums.sha256"
+  (cd "$MTX_DIR" && grep " $f\$" sums | sha256sum -c - && tar xzf "$f" mediamtx)
+fi
+sed -i '/^WEBRTC_RTSP=/d' "$APP_DIR/.env"
+grep -q '^WEBRTC_UDP_BASE=' "$APP_DIR/.env" || echo "WEBRTC_UDP_BASE=47190" >> "$APP_DIR/.env"
+# one MediaMTX path per camera, fed by the recorder as MPEG-TS on local UDP
+MTX_PATHS="$(cd "$APP_DIR" && set -a && . ./.env && set +a && ./.venv/bin/python -c '
+import recorder
+for d, _ in recorder.CAMERAS:
+    print(f"  \"{d}\":\n    source: udp+mpegts://127.0.0.1:{recorder.webrtc_port(d)}")')"
+TOKEN_HASH="$(grep '^BRIDGE_TOKEN=' "$APP_DIR/.env" | cut -d= -f2- | tr -d '\n' | sha256sum | cut -d' ' -f1 | xxd -r -p | base64)"
+umask 077
+cat > "$MTX_DIR/mediamtx.yml" <<MTX
+logLevel: info
+logDestinations: [file]
+logFile: $HOME/yoosee-recorder/mediamtx.log
+readTimeout: 30s
+authMethod: internal
+authInternalUsers:
+- user: viewer
+  pass: sha256:$TOKEN_HASH
+  permissions: [{action: read}]
+api: false
+metrics: false
+pprof: false
+playback: false
+rtmp: false
+hls: false
+srt: false
+rtsp: false
+webrtc: true
+webrtcAddress: :47185
+webrtcLocalUDPAddress: :47186
+webrtcLocalTCPAddress: :47186
+webrtcIPsFromInterfaces: false
+webrtcAdditionalHosts: [$PUBLIC_IP]
+paths:
+$MTX_PATHS
+MTX
+umask 022
+mkdir -p "$HOME/.config/systemd/user"
+cat > "$HOME/.config/systemd/user/yoosee-mediamtx.service" <<UNIT
+[Unit]
+Description=MediaMTX (WebRTC for the recorder's live view)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$MTX_DIR
+ExecStart=$MTX_DIR/mediamtx $MTX_DIR/mediamtx.yml
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+UNIT
+systemctl --user daemon-reload
+systemctl --user enable yoosee-mediamtx
+systemctl --user restart yoosee-mediamtx
+
 # ---- unit ---------------------------------------------------------------
 say "installing user unit"
 mkdir -p "$HOME/.config/systemd/user"
