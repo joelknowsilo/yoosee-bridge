@@ -70,6 +70,7 @@ LIVE = os.environ.get("LIVE", "1") == "1"
 # Record the camera's audio track (AAC 16 kHz mono, as delivered).
 AUDIO = os.environ.get("AUDIO", "1") == "1"
 AUDIO_BITRATE = os.environ.get("AUDIO_BITRATE", "32k")
+AUDIO_GAIN_DB = float(os.environ.get("AUDIO_GAIN_DB", "18"))
 LIVE_LADDER = [int(w) for w in os.environ.get("LIVE_LADDER", "640,400").replace(" ", "").split(",") if w]
 LIVE_BITRATE = {640: "800k", 400: "350k", 480: "450k", 360: "250k"}
 # x264 preset for the live rungs. The box is an Atom N2800 shared with other
@@ -418,9 +419,10 @@ class Pipeline:
         self.vw = self.aw = None
         proc = self.proc
         if proc and proc.returncode is None:
-            # inputs closed: ffmpeg finishes the open segments and exits
+            # inputs closed: ffmpeg works through what it still has queued,
+            # finishes the open segments and exits (systemd allows 90 s)
             try:
-                await asyncio.wait_for(proc.wait(), 8)
+                await asyncio.wait_for(proc.wait(), 30)
             except asyncio.TimeoutError:
                 proc.kill()
                 try:
@@ -544,7 +546,11 @@ class Recorder:
             aouts = [f"[a{i}]" for i in range(len(rungs))] + ["[aa]"] + (["[ao]"] if rtc else [])
             # aresample fills holes (camera silent, reconnects) with silence so
             # sound stays in step with the picture
-            chains.append(f"[1:a]asetpts={clock},aresample=async=1:min_hard_comp=0.1,"
+            # the camera microphones are quiet (mean around -57 dB): a fixed
+            # boost with a limiter. Not dynaudnorm: its ~1 s look-ahead would
+            # put live sound behind the picture.
+            gain = f"volume={AUDIO_GAIN_DB}dB,alimiter=limit=0.9:attack=5:release=80:level=disabled," if AUDIO_GAIN_DB else ""
+            chains.append(f"[1:a]asetpts={clock},aresample=async=1:min_hard_comp=0.1,{gain}"
                           f"asplit={len(aouts)}" + "".join(aouts))
         args += ["-filter_complex", ";".join(chains)]
         # every output writes packets as they come: the default interleaving

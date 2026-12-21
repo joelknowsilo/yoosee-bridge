@@ -23,9 +23,11 @@ unmute control.
 
 ## 1. Live
 
-Live is HLS with an adaptive ladder. Two renditions exist: rung `0` (640 px,
-800k) and rung `1` (400 px, 350k). hls.js picks the rung and steps down when
-throughput falls.
+Live is HLS with an adaptive ladder, set by `LIVE_LADDER` on the recorder.
+The code default is rung `0` (640 px, 800k) and rung `1` (400 px, 350k, 10 fps);
+on the current Atom box it is set to `640` only (CPU), so the master lists one
+rung. hls.js picks the rung and steps down when throughput falls. WebRTC
+(below) is the preferred live path.
 
 ```
 GET /cam/{id}/index.m3u8                  master playlist, lists the rungs

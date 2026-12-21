@@ -90,6 +90,11 @@ Verified: per-camera archive back to back (0 s gaps) with audio; live 640 +
 400 with audio; WebRTC connects through the website, first picture ~1-1.7 s;
 retention and quota guard (on a throwaway tree).
 
+Tuning on this box (in `.env`): `LIVE_LADDER=640` (the 400 px rung made the
+busier camera fall behind, so one of the two live views always stalled).
+Audio is boosted `AUDIO_GAIN_DB=18` with a limiter (the camera microphones
+average about -57 dB).
+
 Open:
 
 - **CPU is still the limit** (Atom N2800 + another user's torrent client):
