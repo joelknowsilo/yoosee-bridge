@@ -57,56 +57,48 @@ only copy of the vendored protocol code (MIT, from ha-yoosee).
 
 ---
 
-## 3. State (2026-12-21, after the takeover)
+## 3. State (2026-12-21, evening update)
 
-Working and verified on the server:
+How it works now:
 
-- Both cameras recorded 24/7: 1 fps H.264, 60 s segments, **with audio**
-  (AAC mono), into the dated tree. The "0-byte per-camera segments" bug was
-  already gone when this was taken over: files in `stage/` are 0 bytes only
-  while ffmpeg still buffers them; finished ones move to `archive/`.
-- `combined` composite 1280x720, now with both cameras' audio mixed. One tile
-  per camera (if a camera restarted inside a minute, its longest piece is used,
-  instead of adding a third tile).
-- Live ladder, 640 px / 800k and 400 px / 350k, both with audio.
-- `api/at`, `api/hour`, `/media` (200, and 206 on ranges); 404 only for gaps.
-- Retention and the quota guard, proven against a throwaway tree with the real
-  code (`prune_once`, `quota_loop`): hours past 30 days removed; over the cap
-  capture pauses, oldest hours go first, then capture resumes. The real
-  archive was not touched for this.
-- Recorder restarts cleanly (`deploy.sh` restarts it) and resumes recording.
+- **One long-lived ffmpeg per camera** (`Pipeline`), fed across camera
+  reconnects. While a camera is silent, its last keyframe is replayed once a
+  second and silent AAC is fed, so archive and live run on (frozen picture,
+  no hole). `/ping` shows `picture_age_s` and `ffmpeg` health. A watchdog
+  restarts an ffmpeg that writes nothing for `STALL_S` (60 s).
+- **Wall-clock stamps** inside ffmpeg (`setpts=(RTCTIME-t0)/...`). The raw
+  HEVC pipe has no timestamps; the old `-r 15` counted frames, so a 7 fps
+  camera ran at half speed (live fell behind, "1-minute" files held ~25 s).
+- **Archive naming:** ffmpeg writes `p<t0>-NNNNNN.ts` plus `p<t0>.csv`
+  (segment list); the mover names each piece `end - length` (exact, whatever
+  ffmpeg's lag). Pieces are 60 s from the pipeline's first picture, not
+  clock-aligned. No x264 look-ahead (at 1 fps it delayed files 20-40 s).
+- **Composite** is built per wall-clock minute by decoding each camera's
+  covering pieces and trimming the exact window (never `-ss`: a piece has a
+  single keyframe), then a copy pass to interleave. Runs at nice 19.
+- **WebRTC:** rung 0 is tee'd as MPEG-TS over local UDP (`WEBRTC_UDP_BASE`,
+  47190+) to MediaMTX (`~/yoosee-recorder/mediamtx`, unit
+  `yoosee-mediamtx`), WHEP on :47185, media :47186 UDP + ICE-TCP. Readers
+  log in as `viewer` / BRIDGE_TOKEN (sha256 in the generated config).
+  The website relays the WHEP offer; HLS stays as the fallback.
+- **CPU:** RC5 decrypt vectorised with numpy (pinned <2.3: newer wheels need
+  glibc 2.28, the box has 2.23); 400 px rung at 10 fps with fast_bilinear;
+  minimal input probing (`-analyzeduration 0` still means 5 s for raw
+  HEVC, hence `-probesize 512k`).
 
-**CPU is the limit.** The box is an Intel Atom N2800 (2 cores / 4 threads,
-2011), shared with another user's torrent client. Measured per camera at
-15 fps: HEVC decode ~28% of a core, 640 px x264 `veryfast` ~87%,
-`ultrafast` ~35%, 400 px `ultrafast` ~25%. With `veryfast` two cameras needed
-more CPU than the box has: ffmpeg fell behind, the input pipe filled, frames
-were dropped, and the partial writes corrupted the HEVC stream (the endless
-"Could not find ref with POC" / "Duplicate POC" lines). Fixed by:
+Verified: per-camera archive back to back (0 s gaps) with audio; live 640 +
+400 with audio; WebRTC connects through the website, first picture ~1-1.7 s;
+retention and quota guard (on a throwaway tree).
 
-- `LIVE_PRESET=ultrafast` (env, default) for the live rungs;
-- `PipeWriter`: 1 MB pipes, never split a frame, queue the remainder; past
-  `BACKLOG_MAX` drop to the next keyframe instead of feeding broken references;
-- stopping ffmpeg by closing its input and waiting, so a restart does not lose
-  the open minute.
+Open:
 
-After the fix: no decoder errors and no dropped frames; load ~4 instead of ~6.
-
-Still open:
-
-- Terrace (`6030238808`) still drops out now and then with "camera stopped
-  sending the picture" (15 s without video) and reconnects within ~15 s. With
-  nothing dropped on our side, this is the camera / vendor relay, not this box.
-- A faster box would remove the CPU ceiling (a 4 vCPU cloud VM is ~4-6x this
-  Atom). The owner decides on purchases.
-- Reboot persistence still needs `loginctl enable-linger` (needs sudo); after a
-  reboot run `systemctl --user start yoosee-recorder`.
-- Audio is re-encoded to AAC 32k mono (cheap at 16 kHz); `-c:a copy` would
-  save a little CPU but was not tried.
-- The camera token was committed in plain text to this public repo
-  (`INTEGRATION.md`, pushed earlier) and must be **rotated**: change
-  `BRIDGE_TOKEN` in the recorder's `.env`, restart, and update every proxy that
-  uses it.
+- **CPU is still the limit** (Atom N2800 + another user's torrent client):
+  Reception still drops frames in bursts at times. A faster box (a 4-core
+  VPS in Singapore is ~30 ms from the Bangkok relay the cameras use) removes it.
+- Terrace drops out now and then (camera/relay side); reconnects in ~10 s,
+  now without a hole.
+- Reboot persistence needs `loginctl enable-linger` (sudo).
+- The camera token leaked in this public repo's history and must be rotated.
 
 ## 4. The one hard constraint: a single session
 
