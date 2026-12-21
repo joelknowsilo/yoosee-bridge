@@ -23,12 +23,14 @@ import json
 import os
 import shutil
 import signal
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from aiohttp import web
 
+from yoosee_cloud.gwell.av import AudioUnit
 from yoosee_cloud.gwell.fmp4 import split_nals
 from yoosee_cloud.gwell.iot_call import IotCall
 
@@ -65,6 +67,9 @@ COMPOSITE_CRF = os.environ.get("COMPOSITE_CRF", "56")
 # costs one extra output rather than a second camera session and a second
 # decode. Widths are a bandwidth ladder; the players pick.
 LIVE = os.environ.get("LIVE", "1") == "1"
+# Record the camera's audio track (AAC 16 kHz mono, as delivered).
+AUDIO = os.environ.get("AUDIO", "1") == "1"
+AUDIO_BITRATE = os.environ.get("AUDIO_BITRATE", "32k")
 LIVE_LADDER = [int(w) for w in os.environ.get("LIVE_LADDER", "640,400").replace(" ", "").split(",") if w]
 LIVE_BITRATE = {640: "800k", 400: "350k", 480: "450k", 360: "250k"}
 # a live viewer is considered present for this long after its last request
@@ -131,6 +136,8 @@ class Camera:
     proc: asyncio.subprocess.Process | None = None
     started_at: float = field(default_factory=time.monotonic)
     last_view: float = 0.0
+    vfd: int | None = None
+    afd: int | None = None
     units: int = 0
     segments: int = 0
     error: str | None = None
@@ -183,20 +190,30 @@ class Recorder:
                 break
             await asyncio.sleep(RETRY_S)
 
-    def _ffmpeg_args(self, out: Path, live: Path | None = None) -> list[str]:
+    def _ffmpeg_args(self, out: Path, live: Path | None = None,
+                     vfd: int | None = None, afd: int | None = None) -> list[str]:
         gop = int(float(FPS)) * SEGMENT_S
         args = [
             FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin",
             # timestamp by arrival: the camera's own pts is unreliable and the
             # mpegts muxer refuses packets without one
             "-use_wallclock_as_timestamps", "1",
-            "-f", "hevc", "-i", "pipe:0",
         ]
+        if vfd is not None:
+            # two inputs: the video and audio arrive on separate fds
+            args += ["-r", "15", "-f", "hevc", "-i", f"pipe:{vfd}"]
+            if afd is not None:
+                # the audio is already AAC; copy it rather than re-encode
+                args += ["-f", "aac", "-i", f"pipe:{afd}"]
+        else:
+            args += ["-f", "hevc", "-i", "pipe:0"]
         if not LIVE:
             args += ["-vf", f"fps={FPS}"]
         archive_out = [
             "-c:v", "libx264", "-preset", PRESET, "-tune", "stillimage",
-            "-crf", CRF, "-g", str(gop), "-an",
+            "-crf", CRF, "-g", str(gop),
+            *([] if afd is not None else ["-an"]),
+            *(["-c:a", "aac", "-b:a", AUDIO_BITRATE, "-ac", "1"] if afd is not None else []),
             # a cut can only happen on a keyframe, so nail one to every segment
             # boundary: a plain GOP leaves segments 1-2 min long and ragged
             "-force_key_frames", f"expr:gte(t,n_forced*{SEGMENT_S})",
@@ -223,22 +240,29 @@ class Recorder:
         # branch to both leaves HLS with an unmapped variant stream.
         for i, width in enumerate(LIVE_LADDER):
             rate = LIVE_BITRATE.get(width, "400k")
-            args += ["-map", "[v%d]" % i,
-                     "-c:v:%d" % i, "libx264", "-preset:v:%d" % i,
+            args += ["-map", "[v%d]" % i]
+            # HLS refuses the same elementary stream in two variants, so each
+            # rung gets its own audio mapping rather than sharing a:0
+            if afd is not None:
+                args += ["-map", "1:a"]
+            args += ["-c:v:%d" % i, "libx264", "-preset:v:%d" % i,
                      "veryfast" if i == 0 else "ultrafast",
                      "-tune:v:%d" % i, "zerolatency", "-g:v:%d" % i, "15",
                      "-threads:v:%d" % i, "1", "-b:v:%d" % i, rate,
                      "-maxrate:v:%d" % i, rate, "-bufsize:v:%d" % i, rate]
         # one frame rate for every output, so segments stay a known length
         args += ["-fps_mode", "cfr", "-r", "15"]
+        groups = " ".join("v:%d,a:%d" % (i, i) for i in range(len(LIVE_LADDER))) if afd is not None else None
         args += ["-f", "hls", "-hls_time", "1", "-hls_list_size", "4",
                  "-hls_delete_threshold", "2",
                  "-hls_flags", "delete_segments+omit_endlist+independent_segments",
                  "-master_pl_name", "index.m3u8",
-                 "-var_stream_map", " ".join("v:%d" % i for i in range(len(LIVE_LADDER))),
+                 *(["-c:a", "aac", "-b:a", AUDIO_BITRATE, "-ac", "1"] if afd is not None else []),
+                 *(["-var_stream_map", groups] if groups else
+                   ["-var_stream_map", " ".join("v:%d" % i for i in range(len(LIVE_LADDER)))]),
                  "-hls_segment_filename", str((live or LIVE_ROOT) / "%v" / "%d.ts"),
                  str((live or LIVE_ROOT) / "%v" / "index.m3u8")]
-        return args + ["-map", "[va]"] + archive_out
+        return args + ["-map", "[va]"] + (["-map", "1:a"] if afd is not None else []) + archive_out
 
     async def _capture(self, cam: Camera, stage: Path) -> None:
         session = await self.link.get()
@@ -255,9 +279,26 @@ class Recorder:
                     shutil.rmtree(live, ignore_errors=True)
                 for i in range(len(LIVE_LADDER)):
                     (live / str(i)).mkdir(parents=True, exist_ok=True)
-            proc = cam.proc = await asyncio.create_subprocess_exec(
-                *self._ffmpeg_args(stage, live), stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            # raw (not asyncio) pipes for the media: the transport objects add
+            # buffering and pause the reader, and an audio track next to video
+            # needs to be written without waiting on it
+            vfd = cam.vfd = os.pipe2(os.O_NONBLOCK)
+            afd = cam.afd = os.pipe2(os.O_NONBLOCK)
+            os.set_blocking(vfd[1], False)
+            os.set_blocking(afd[1], False)
+            if AUDIO:
+                proc = cam.proc = await asyncio.create_subprocess_exec(
+                    *self._ffmpeg_args(stage, live, vfd[0], afd[0]),
+                    pass_fds=(vfd[0], afd[0]),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+                os.close(vfd[0])
+                os.close(afd[0])
+                cam.vfd, cam.afd = vfd[1], afd[1]
+            else:
+                cam.vfd = cam.afd = None
+                proc = cam.proc = await asyncio.create_subprocess_exec(
+                    *self._ffmpeg_args(stage, live), stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
             err = asyncio.create_task(self._drain(cam))
             try:
                 await self._pump(cam, call)
@@ -277,12 +318,22 @@ class Recorder:
                 log(f"{cam.device_id} ffmpeg: {text[:200]}")
 
     async def _pump(self, cam: Camera, call: IotCall) -> None:
-        assert cam.proc and cam.proc.stdin
-        stdin = cam.proc.stdin
+        assert cam.proc and cam.vfd is not None and cam.afd is not None
+        vfd, afd = cam.vfd, cam.afd
         last_drain = time.monotonic()
         started = False
+        drop_v = drop_a = 0
         try:
-            async for unit in call.units():
+            async for unit in call.units(with_audio=AUDIO):
+                if isinstance(unit, AudioUnit):
+                    if not started:
+                        continue
+                    for frame in unit.frames:
+                        try:
+                            os.write(afd, frame)
+                        except BlockingIOError:
+                            drop_a += 1
+                    continue
                 if not hasattr(unit, "codec"):
                     continue
                 nals = split_nals(unit.data)
@@ -295,21 +346,25 @@ class Recorder:
                     started = True
                     log(f"{cam.device_id}: recording")
                 cam.units += 1
-                stdin.write(b"".join(b"\0\0\0\1" + n for n in nals))
+                try:
+                    os.write(vfd, b"".join(b"\0\0\0\1" + n for n in nals))
+                except BlockingIOError:
+                    drop_v += 1
                 now = time.monotonic()
                 if now - last_drain > 5:
-                    await stdin.drain()
                     last_drain = now
                     if cam.proc.returncode is not None:
                         raise RuntimeError("ffmpeg exited")
                 if self.paused:
                     raise RuntimeError("paused by quota guard")
-            await stdin.drain()
         finally:
-            try:
-                stdin.close()
-            except Exception:
-                pass
+            for fd in (vfd, afd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if drop_v or drop_a:
+                log(f"{cam.device_id}: dropped {drop_v} video / {drop_a} audio frames (pipe full)")
 
     # ---- staging -> archive --------------------------------------------
     async def move_loop(self) -> None:

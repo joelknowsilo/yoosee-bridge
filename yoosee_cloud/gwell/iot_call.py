@@ -117,7 +117,12 @@ class IotCall:
         self._data.send(iot_media.build_control(self._stream_id, iot_media.CMD_START, self._conn_type, self._param))
         self._step = "waiting for the picture"
 
-    async def units(self) -> AsyncIterator[VideoUnit | AudioUnit]:
+    async def units(self, with_audio: bool = False) -> AsyncIterator[VideoUnit | AudioUnit]:
+        """Video units, plus audio too when asked.
+
+        Audio is skipped by default because most callers only want pictures;
+        the codec is AAC at 16 kHz as delivered, so it needs no transcode.
+        """
         parser = self._parser
         audio = None
         kicked = False
@@ -151,7 +156,7 @@ class IotCall:
                         if code:
                             raise IotError(f"camera could not play the recording (code {code})")
                         return
-                elif not isinstance(item, AudioUnit) or audio == "amr":
+                elif (with_audio and isinstance(item, AudioUnit)) or not isinstance(item, AudioUnit) or audio == "amr":
                     if isinstance(item, VideoUnit):
                         last = time.monotonic()
                         self._step = "streaming"
