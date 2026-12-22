@@ -7,7 +7,7 @@ import struct
 import time
 from collections.abc import AsyncIterator
 
-from . import iot, iot_media, iot_playback, kcp
+from . import iot, iot_media, iot_playback, kcp, userdata
 from .av import AudioUnit, VideoUnit
 from .crypto import RC5
 from .iot_session import IotError, IotSession
@@ -72,6 +72,9 @@ class IotCall:
         self._received = 0
         self._parser = iot_media.MediaParser()
         self._tasks: list[asyncio.Task] = []
+        # the camera's JSON notices on the user-data channel, newest per "type"
+        self.notices: dict[int, tuple[dict, float]] = {}
+        self.notice_event = asyncio.Event()
 
     async def open(self) -> None:
         self._session.calls[self.link_id] = self
@@ -176,6 +179,14 @@ class IotCall:
         """
         option = iot_media.PTZ_OPTIONS[direction.lower()]
         self._data.send(iot_media.build_ptz_record(option, self._key, os.urandom(1)[0] & 0x0F))
+
+    def send_user(self, block: bytes) -> None:
+        """Send one user-data block (see userdata.build) to the camera."""
+        body = self._key.encrypt_ecb(block)
+        self._data.send(struct.pack("<BBH", iot_media.TLV_USER, iot_media.user_data_flag(os.urandom(1)[0] & 0x0F),
+                                    4 + len(body)) + body)
+        _LOGGER.info("user data sent, %d bytes, %s", len(block), block[8:].hex() if len(block) < 24 else
+                     block[8:16].hex() + " " + block[16:].decode("utf-8", "replace"))
 
     async def close(self) -> None:
         _LOGGER.debug("call ended while %s: %d packets, control acked %d, camera start %s, %d bytes, stream v%d, %d skipped",
@@ -292,14 +303,26 @@ class IotCall:
             return body[:48].hex()
         return f"type {body[5]}, channel {body[6]}, option {body[7]}, data {body[8:].hex()}"
 
+    def _on_user_data(self, body: bytes) -> None:
+        try:
+            blocks = userdata.parse(body)
+        except (ValueError, struct.error):
+            _LOGGER.info("user data, %d bytes, unreadable: %s", len(body), self._show_user_data(body))
+            return
+        for block in blocks:
+            message = block.json()
+            _LOGGER.info("user data: domain %d cmd 0x%02x word %d: %s", block.domain, block.cmd, block.word,
+                         block.payload.decode("utf-8", "replace") if message is not None else block.payload.hex())
+            if message is not None and isinstance(message.get("type"), int):
+                self.notices[message["type"]] = (message, time.time())
+                self.notice_event.set()
+                self.notice_event = asyncio.Event()
+
     def _on_records(self, records: list[tuple[int, bytes]]) -> None:
         for kind, body in records:
             self._records += 1
             if kind == iot_media.TLV_USER:
-                # user data from the camera. Its blocks are shorter (17 bytes)
-                # than the 28 the app sends, so read the header by hand: the
-                # camera currently speaks channel 9 only, at connect time.
-                _LOGGER.info("user data, %d bytes, %s", len(body), self._show_user_data(body))
+                self._on_user_data(body)
             elif kind == iot_media.TLV_CONTROL:
                 _LOGGER.debug("control record, %d bytes, %s", len(body), body[:32].hex())
             elif self._records <= LOGGED_RECORDS:

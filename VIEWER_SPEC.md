@@ -162,6 +162,13 @@ POST /cam/{id}/ptz?dir=left|right|up|down&steps=1..30
      -> {"dir":"left","steps":1}
 ```
 
+> **Status 2026-12-22: not working.** Re-measured on Terrace with frame
+> differencing and snapshots: 10 and 30 steps in either direction leave the
+> picture unchanged (the earlier PSNR result was within noise), and the
+> alternative JSON framing (`{"type":22,...}` on the user-data channel) did not
+> move it either. The endpoint still answers 200. Keep the pad hidden until
+> `CONTROLS_HANDOVER.md` says otherwise.
+
 One step is one tiny motor step — a single step is barely visible. `steps` is
 capped at 30 per request and the recorder paces them itself at `PTZ_STEP_S`
 (0.35 s), answering only after the last one, so a request already covers a
@@ -182,6 +189,32 @@ only offers four directions); let go and it simply stops at the last step.
 - `503` = camera not connected right now (recorder reconnecting); allow retry.
   `400` = bad `dir`, `404` = unknown camera.
 - Show the pad only for a real camera id; hide it for `combined`.
+
+## 2c. Light, siren, night vision
+
+Same token, numeric camera id only (`combined` -> 404). They go through the
+IoTVideo cloud session the recorder holds, so they work without a live player.
+
+```
+GET  /cam/{id}/controls
+     -> {"light":false,"siren":false,"night":"ir","night_modes":["ir","color","smart"],"ptz":true}
+POST /cam/{id}/light?on=1|0      -> {"light":true}
+POST /cam/{id}/siren?on=1|0      -> {"siren":true,"auto_off_s":30}
+POST /cam/{id}/night?mode=ir|color|smart -> {"night":"ir"}
+GET  /cam/{id}/model[?path=Action.whiteLightCtrl]   (raw thing model, for debugging)
+```
+
+- Any value may be `null` (unknown). `light` follows the camera's own notice
+  on the live call, so it is right even if someone uses the Yoosee app.
+- `siren` on always stops by itself after 30 s (server-side). Status: the
+  camera accepts the command, but sounding it was **not** tested (live hostel)
+  — treat it as unverified until someone tries it on site.
+- `night`: the camera accepts and stores the three modes; the names are our
+  reading of the Yoosee app's options and switching was not visible in a lit
+  scene. Treat as unverified.
+- Errors: `400` bad `on`/`mode`, `401` token, `404` unknown camera,
+  `503` cloud session down or the camera refused (body says the code).
+- `ptz` is always `true` for now — the pad itself is not working, see §2b.
 
 ---
 

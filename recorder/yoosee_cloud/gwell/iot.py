@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from .cloud import material_hash
+from . import qlz
 from .crypto import GUTE_BASE_KEY, RC5
 
 MAGIC = 0x7F
@@ -26,6 +27,12 @@ FT_CALL_ERROR = 0xA5
 FT_INIT_INFO = 0xA6
 FT_INNER = 0xB9
 FT_RECEIPT = 0xBA
+# thing model ("GDM" in the SDK): read a leaf, run an Action, write a
+# ProWritable, and the camera's own reports of changed state
+FT_MODEL_REPORT = 0xAA
+FT_MODEL_ACTION = 0xAC
+FT_MODEL_WRITE = 0xAE
+FT_MODEL_GET = 0xB7
 
 OPT_COMPRESSED = 1
 OPT_STATIC = 1 << 16
@@ -168,9 +175,22 @@ def decode(wire: bytes, session_key: RC5 | None = None) -> Frame:
     peer_id, seq, ref, opt = struct.unpack_from("<QIII", f, 4)
     if not opt & OPT_RESP and ref != _checksum(f):
         raise ValueError("IoTVideo frame checksum mismatch")
+    body = bytes(f[HEADER_LEN:])
     if opt & OPT_COMPRESSED:
-        raise ValueError("compressed IoTVideo frame")
-    return Frame(f[0], f[1], peer_id, seq, ref, opt, bytes(f[HEADER_LEN:]))
+        # QuickLZ; the low option word carries the unpacked length (x2)
+        try:
+            body = qlz.unzip(body[:_sealed_len(f)], (opt & 0xFFFF) >> 1)
+        except (ValueError, IndexError) as e:
+            raise CompressedError(str(e), f[1], body) from None
+    return Frame(f[0], f[1], peer_id, seq, ref, opt, body)
+
+
+class CompressedError(ValueError):
+    """A compressed frame we could not unpack; keeps the body for diagnosis."""
+
+    def __init__(self, message: str, ftype: int, body: bytes) -> None:
+        super().__init__(f"compressed frame 0x{ftype:02x}: {message}")
+        self.body = body
 
 
 def _salt(rand) -> int:
@@ -323,3 +343,166 @@ def parse_inner(body: bytes) -> tuple[int, int, int] | None:
         return None
     link_id, _, code = struct.unpack_from("<3I", body, 0x20)
     return body[0x1C], link_id, code
+
+
+# ---- thing model ---------------------------------------------------------
+#
+# Disassembled from the vendor SDK (IotVideoSDK.dll: giot_eif_get_gdm_data_object,
+# giot_eif_send_data_object_mesg and their response handlers; the Android
+# MessageMgr.nativeSetData picks the frame). All go to the IoTVideo server like
+# the other session frames, need an ack and a response (opt mode 3).
+#
+# read  0xB7: u64 device | u32 0 | u16 len(path) | path NUL
+#       answer: u64 device | u32 flags (bit 0: data follows) | u16 error | u16 len | JSON
+# write 0xAC ("Action..." paths) / 0xAE (anything else, i.e. "ProWritable..."):
+#       u64 our tid | u32 msg id | u16 flags (1: device id follows) | u8 target
+#       (3 action, 4 write) | u8 len(path) | u16 len(json) | u64 device | path NUL | json NUL
+# report 0xAA (camera -> us): u32 id | u16 flags | u8 target | u8 len(path) |
+#       u16 len(json) | [u64 source if flags & 1] | path NUL | json NUL
+MODEL_ACTION = 3
+MODEL_WRITE = 4
+MODEL_HAS_ID = 1
+
+
+def build_model_get(session_id: int, key: RC5, seq: int, device_id: int, path: str, rand=os.urandom) -> bytes:
+    leaf = path.encode()
+    body = struct.pack("<QIH", device_id & _M64, 0, len(leaf)) + leaf + b"\0"
+    return _seal(_plain(MAGIC_SESSION, FT_MODEL_GET, session_id, seq,
+                        OPT_SESSION | OPT_NEED_ACK | OPT_NEED_RESP | _salt(rand), body), key)
+
+
+def parse_model_get_resp(body: bytes) -> tuple[int, str | None]:
+    """(error, JSON text or None)."""
+    _, flags, error, n = struct.unpack_from("<QIHH", body)
+    if not flags & 1:
+        return error, None
+    return error, body[16:16 + n].split(b"\0", 1)[0].decode("utf-8", "replace")
+
+
+def model_target(path: str) -> tuple[int, int]:
+    """(frame type, target) for a write: the SDK sends anything naming Action
+    as an action and everything else as a property write."""
+    return (FT_MODEL_ACTION, MODEL_ACTION) if "Action" in path else (FT_MODEL_WRITE, MODEL_WRITE)
+
+
+def build_model_set(session_id: int, key: RC5, seq: int, tid: int, msg_id: int, device_id: int, path: str,
+                    value: str, rand=os.urandom) -> bytes:
+    leaf, data = path.encode(), value.encode()
+    if len(leaf) > 0xFF or len(data) > 0xFFFF:
+        raise ValueError("thing-model path or value too long")
+    ftype, target = model_target(path)
+    body = (struct.pack("<QIHBBHQ", tid & _M64, msg_id & _M, MODEL_HAS_ID, target, len(leaf), len(data),
+                        device_id & _M64) + leaf + b"\0" + data + b"\0")
+    return _seal(_plain(MAGIC_SESSION, ftype, session_id, seq,
+                        OPT_SESSION | OPT_NEED_ACK | OPT_NEED_RESP | _salt(rand), body), key)
+
+
+def parse_model_report(body: bytes) -> tuple[int, int | None, str, str]:
+    """(target, source device or None, path, JSON) of a camera's report."""
+    _, flags, target, n_leaf, n_json = struct.unpack_from("<IHBBH", body)
+    o = 10
+    source = None
+    if flags & MODEL_HAS_ID:
+        source = struct.unpack_from("<Q", body, o)[0]
+        o += 8
+    leaf = body[o:o + n_leaf].decode("utf-8", "replace")
+    o += n_leaf + 1
+    return target, source, leaf, body[o:o + n_json].decode("utf-8", "replace")
+
+
+# ---- fragments -----------------------------------------------------------
+#
+# A frame longer than 0x588 bytes (a whole thing model, say) is cut into
+# 0x570-byte pieces, each sent as its own datagram with a 24-byte header
+# (gute_session.c in the SDK: gute_send_fragment_init / recv_fragment_dat):
+#
+#   70 | kind (1 piece, 2 ack) | u16 datagram length | u64 frame id | u32 frame
+#   seq | u16 whole length | u8 piece count | u8 piece index | u16 key | u16 check | piece
+#
+# The SDK cuts at 0x570 bytes, the server at 0x3F0: join the pieces in index
+# order rather than trusting a fixed size.
+#
+# Bytes 4..0x14 are XORed word-wise with the key; check = key | OR of those
+# words in the clear. The receiver acks every piece with a bare 24-byte header
+# (kind 2) carrying the same bytes 4..0x14. Joined, the pieces are an ordinary
+# sealed frame.
+FRAG_MAGIC = 0x70
+FRAG_PIECE = 1
+FRAG_ACK = 2
+FRAG_HEAD = 0x18
+FRAG_CHUNK = 0x570
+
+
+@dataclass(frozen=True)
+class Fragment:
+    kind: int
+    ident: bytes        # bytes 4..0x14 in the clear: id, seq, length, index
+    total: int
+    count: int
+    index: int
+    data: bytes
+
+    @property
+    def key(self) -> bytes:
+        return self.ident[:12]
+
+
+def parse_fragment(wire: bytes) -> Fragment:
+    if len(wire) < FRAG_HEAD or wire[0] != FRAG_MAGIC:
+        raise ValueError("not a fragment")
+    size, key, check = struct.unpack_from("<H", wire, 2)[0], *struct.unpack_from("<HH", wire, 0x14)
+    words = [w ^ key for (w,) in struct.iter_unpack("<H", wire[4:0x14])]
+    seen = key
+    for w in words:
+        seen |= w
+    if seen != check:
+        raise ValueError("fragment check mismatch")
+    ident = struct.pack("<8H", *words)
+    total, count, index = struct.unpack_from("<HBB", ident, 0x0C)
+    count = count or (total + FRAG_CHUNK - 1) // FRAG_CHUNK
+    return Fragment(wire[1], ident, total, count, index, bytes(wire[FRAG_HEAD:min(size, len(wire))]))
+
+
+def build_fragment_ack(piece: Fragment, rand=os.urandom) -> bytes:
+    key = int.from_bytes(rand(2), "little")
+    words = struct.unpack("<8H", piece.ident)
+    check = key
+    for w in words:
+        check |= w
+    return (struct.pack("<BBH", FRAG_MAGIC, FRAG_ACK, FRAG_HEAD) + struct.pack("<8H", *(w ^ key for w in words))
+            + struct.pack("<HH", key, check))
+
+
+class Reassembler:
+    """Collects the pieces of fragmented frames; feed() returns a whole frame."""
+
+    def __init__(self, keep: int = 8) -> None:
+        self._parts: dict[bytes, dict[int, bytes]] = {}
+        self._totals: dict[bytes, int] = {}
+        self._done: list[bytes] = []
+        self._keep = keep
+
+    def feed(self, piece: Fragment) -> bytes | None:
+        if piece.key in self._done:
+            return None
+        parts = self._parts.setdefault(piece.key, {})
+        self._totals[piece.key] = piece.total
+        parts[piece.index] = piece.data
+        count = piece.count
+        if len(parts) < count:
+            if len(self._parts) > self._keep:
+                oldest = next(iter(self._parts))
+                self._parts.pop(oldest, None)
+                self._totals.pop(oldest, None)
+            return None
+        del self._parts[piece.key]
+        total = self._totals.pop(piece.key)
+        self._done = (self._done + [piece.key])[-self._keep:]
+        return b"".join(parts[i] for i in range(count))[:total]
+
+
+def model_set_error(answer: bytes) -> int:
+    """Error code in the answer to a thing-model write (0 = done). The answer is
+    u64 0 | u64 our id | u64 device | u32 msg id | u16 error. Seen: 8036 for an
+    Action written as {"ctlVal":..} (this firmware wants {"stVal":..})."""
+    return struct.unpack_from("<H", answer, 28)[0] if len(answer) >= 30 else 0

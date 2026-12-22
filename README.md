@@ -12,7 +12,8 @@ from the same decode.
   [bukta-attila/ha-yoosee](https://github.com/bukta-attila/ha-yoosee)).
 - Deploy on the server: `bash recorder/deploy.sh` (user unit `yoosee-recorder`, port 47184).
 - Interface for viewers: [VIEWER_SPEC.md](VIEWER_SPEC.md).
-- Tilt/pan (PTZ) for the website agent: [PTZ_HANDOVER.md](PTZ_HANDOVER.md).
+- Tilt/pan (PTZ) for the website agent: [PTZ_HANDOVER.md](PTZ_HANDOVER.md) (PTZ is not working, see below).
+- Light / siren / night vision, and the thing-model protocol: [CONTROLS_HANDOVER.md](CONTROLS_HANDOVER.md).
 - Operations notes and history: [HANDOVER.md](HANDOVER.md).
 
 The token is required on everything except `/ping`. It lives only in the

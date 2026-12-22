@@ -16,7 +16,8 @@ from .iot_media import MTP_MAGIC, mtp_link
 
 _LOGGER = logging.getLogger(__name__)
 _NAMES = {v: k[3:].lower() for k, v in vars(iot).items() if k.startswith("FT_")}
-_NAMES.update({t + 1: _NAMES[t] + "_resp" for t in (iot.FT_DETECT, iot.FT_CERTIFY, iot.FT_LIST, iot.FT_HEARTBEAT, iot.FT_INIT_INFO)})
+_NAMES.update({t + 1: _NAMES[t] + "_resp" for t in (iot.FT_DETECT, iot.FT_CERTIFY, iot.FT_LIST, iot.FT_HEARTBEAT, iot.FT_INIT_INFO,
+                                                      iot.FT_MODEL_GET, iot.FT_MODEL_ACTION, iot.FT_MODEL_WRITE)})
 
 RESEND_S = 0.6
 LIST_TIMEOUT_S = 5.0
@@ -28,6 +29,7 @@ HEARTBEAT_TIMEOUT_S = 20.0
 HEARTBEAT_INTERVAL_S = 50
 CALL_TIMEOUT_S = 6.0
 QUERY_TIMEOUT_S = 10.0
+MODEL_TIMEOUT_S = 8.0
 AUTH_CODES = (1, 4)
 
 
@@ -60,6 +62,12 @@ class IotSession(asyncio.DatagramProtocol):
         self._call_lock = asyncio.Lock()
         self._queries: dict[int, asyncio.Queue[iot_playback.Message]] = {}
         self._query_lock = asyncio.Lock()
+        self._model_locks: dict[int, asyncio.Lock] = {}
+        self._acked: set[tuple[int, int]] = set()
+        # the cameras' own thing-model reports: device -> path -> (JSON, time)
+        self.model_reports: dict[int, dict[str, tuple[str, float]]] = {}
+        self._pieces = iot.Reassembler()
+        self._dropped = 0
         self._ip = ""
         self._port = 0
         self.heartbeat_interval = HEARTBEAT_INTERVAL_S
@@ -101,6 +109,46 @@ class IotSession(asyncio.DatagramProtocol):
                 found += package.records
             page += 1
         return found
+
+    async def model(self, device_id: int, path: str = "") -> str | None:
+        """Read the camera's thing model (all of it for "", else one leaf such
+        as "ProWritable" or "ProWritable.xyz"). Returns the JSON text."""
+        frame = await self._model_request(
+            iot.FT_MODEL_GET, lambda seq: iot.build_model_get(self._session_id, self._key, seq, device_id, path),
+            f"thing model {path or '(all)'}")
+        error, text = iot.parse_model_get_resp(frame.body)
+        _LOGGER.info("thing model %s of %d: error %d, %d bytes", path or "(all)", device_id, error,
+                     len(text or ""))
+        if error:
+            raise IotError(f"camera refused the thing-model read (code {error})")
+        return text
+
+    async def set_model(self, device_id: int, path: str, value: str) -> bytes:
+        """Run an Action ("Action.x", value {"ctlVal":..}) or write a property
+        ("ProWritable.x", value {"setVal":..}). Returns the raw answer body."""
+        ftype, _ = iot.model_target(path)
+        msg_id = int.from_bytes(os.urandom(4), "little") & 0x7FFFFFFF
+        frame = await self._model_request(
+            ftype, lambda seq: iot.build_model_set(self._session_id, self._key, seq, self._tid, msg_id, device_id,
+                                                   path, value), f"thing-model write {path}")
+        _LOGGER.info("thing model %s := %s on %d: answer 0x%02x %s", path, value, device_id, frame.type,
+                     frame.body[:48].hex())
+        return frame.body
+
+    async def _model_request(self, ftype: int, build, what: str) -> iot.Frame:
+        if not self.alive:
+            raise IotError("IoTVideo session is not up")
+        async with self._model_locks.setdefault(ftype, asyncio.Lock()):
+            seq = self._next_seq()
+            try:
+                frame, _ = await self._request(build(seq), [self._server], ftype, seq, MODEL_TIMEOUT_S, RESEND_S * 2)
+            except IotError as e:
+                if (ftype, seq) in self._acked:
+                    raise IotError(f"no answer to the {what} (the server took it)") from e
+                raise
+            finally:
+                self._acked.discard((ftype, seq))
+            return frame
 
     async def _query(self, device_id: int, cmd: int, payload: bytes) -> list[iot_playback.RecordPage]:
         seq = self._next_seq()
@@ -239,10 +287,30 @@ class IotSession(asyncio.DatagramProtocol):
             if call := self.calls.get(mtp_link(data)):
                 call.on_mtp(data, addr)
             return
+        if data[:1] == bytes((iot.FRAG_MAGIC,)):
+            try:
+                piece = iot.parse_fragment(data)
+            except (ValueError, struct.error) as e:
+                _LOGGER.info("unreadable fragment (%s), %d bytes", e, len(data))
+                return
+            if piece.kind != iot.FRAG_PIECE:
+                return
+            self._transport.sendto(iot.build_fragment_ack(piece), addr)
+            whole = self._pieces.feed(piece)
+            _LOGGER.debug("fragment %d of a %d-byte frame%s", piece.index, piece.total, ", complete" if whole else "")
+            if whole is None:
+                return
+            _LOGGER.info("reassembled a %d-byte frame from pieces (last %d: %s), head %s", len(whole), piece.index,
+                         piece.ident.hex(), whole[:24].hex())
+            data = whole
         try:
             frame = iot.decode(data, self._key)
         except ValueError as e:
-            _LOGGER.debug("dropped packet: %s (%s, %d bytes)", e, data[:2].hex(), len(data))
+            self._dropped += 1
+            log = _LOGGER.info if self._dropped <= 20 else _LOGGER.debug
+            log("dropped packet: %s (%s, %d bytes)", e, data[:2].hex(), len(data))
+            if isinstance(e, iot.CompressedError) and self._dropped <= 2:
+                _LOGGER.info("unpacked body: %s", e.body.hex())
             return
         if frame.magic == iot.MAGIC_SESSION:
             foreign = frame.peer_id != self._session_id
@@ -263,13 +331,18 @@ class IotSession(asyncio.DatagramProtocol):
         if not ack and frame.type in (iot.FT_CALL_ROUTES, iot.FT_CALL_ERROR, iot.FT_INNER):
             self._on_call_frame(frame)
             return
+        if not ack and frame.type == iot.FT_MODEL_REPORT:
+            self._on_model_report(frame)
+            return
         seq, future, ack_only = self._pending.get(frame.type if ack else frame.type - 1, (0, None, False))
         if future is None or future.done():
-            if not ack and future is None:
-                _LOGGER.debug("ignored frame 0x%02x, %d bytes", frame.type, len(frame.body))
+            if not ack and future is None and frame.type not in (iot.FT_HEARTBEAT + 1, 0xCA):
+                _LOGGER.info("ignored frame 0x%02x, %d bytes, %s", frame.type, len(frame.body), frame.body[:64].hex())
             return
         if ack:
             code = struct.unpack_from("<H", frame.body, 2)[0]
+            if frame.seq == seq and not code:
+                self._acked.add((frame.type, seq))
             if frame.seq == seq and code:
                 error = IotAuthError if frame.type == iot.FT_CERTIFY and code in AUTH_CODES else IotError
                 future.set_exception(error(f"IoTVideo server rejected step 0x{frame.type:02x} (code {code})"))
@@ -297,6 +370,16 @@ class IotSession(asyncio.DatagramProtocol):
                     call.fail(IotError(f"camera ended the call (reason {inner[0]}, code {inner[2]})"))
         except (ValueError, IndexError, struct.error) as e:
             _LOGGER.debug("unreadable IoTVideo call frame 0x%02x, %d bytes (%s)", frame.type, len(frame.body), e)
+
+    def _on_model_report(self, frame: iot.Frame) -> None:
+        try:
+            target, source, path, text = iot.parse_model_report(frame.body)
+        except (ValueError, IndexError, struct.error) as e:
+            _LOGGER.info("unreadable thing-model report, %d bytes (%s): %s", len(frame.body), e, frame.body[:64].hex())
+            return
+        _LOGGER.info("thing-model report from %s, target %d: %s = %s", source, target, path, text[:400])
+        if source is not None:
+            self.model_reports.setdefault(source, {})[path] = (text, time.time())
 
     def _on_passthrough(self, passthrough: iot_playback.Passthrough) -> None:
         self.sendto(iot.build_message(self._session_id, self._key, self._next_seq(),

@@ -22,6 +22,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -30,12 +31,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from aiohttp import web
+from aiohttp.abc import AbstractAccessLogger
 
 from yoosee_cloud.gwell.av import AudioUnit
 from yoosee_cloud.gwell.fmp4 import split_nals
 from yoosee_cloud.gwell import iot_call as _iot_call
-from yoosee_cloud.gwell import iot_media
+from yoosee_cloud.gwell import iot, iot_media
 from yoosee_cloud.gwell.iot_call import IotCall
+from yoosee_cloud.gwell.iot_session import IotError
 
 from cloud import SessionLink, log
 
@@ -120,6 +123,14 @@ QUOTA_EVERY_S = float(os.environ.get("QUOTA_EVERY_S", "120"))
 MOVE_EVERY_S = 1.0
 # gap between queued PTZ steps (the motor MCU and the app both pace themselves)
 PTZ_STEP_S = float(os.environ.get("PTZ_STEP_S", "0.35"))
+# the siren endpoint always stops the siren after this long
+SIREN_MAX_S = min(float(os.environ.get("SIREN_MAX_S", "30")), 30.0)
+# ProWritable.nightViewModeV2.enable values. The names are a best reading of
+# the Yoosee app's three night modes; the camera accepts all three (and stores
+# them) but switching was not visible in a lit scene, see CONTROLS_HANDOVER.md.
+NIGHT_MODES = {"ir": 0, "color": 1, "smart": 2}
+NIGHT_BY_VALUE = {v: k for k, v in NIGHT_MODES.items()}
+NOTICE_LIGHT = 12   # camera notice {"type":12,"data":{"whiteLightStatus":0|1}}
 SEGMENT_IDLE_S = 3.0  # a staging file this old is complete
 TOKEN = os.environ.get("BRIDGE_TOKEN", "")
 PORT = int(os.environ.get("PORT", "47184"))
@@ -545,6 +556,8 @@ class Recorder:
         self.piece_secs: dict[Path, float] = {}
         self.composite_failed: set[str] = set()
         self.mover_task: asyncio.Task | None = None
+        self.controls: dict[int, dict[str, tuple[bool, float]]] = {}   # last known light/siren
+        self.siren_stops: dict[int, asyncio.Task] = {}
 
     # ---- capture --------------------------------------------------------
     #
@@ -1096,6 +1109,22 @@ class Recorder:
             raise web.HTTPUnauthorized(text="token required")
 
 
+def redact(text: str) -> str:
+    """The token rides in ?t= on many URLs; never let it reach a log."""
+    return re.sub(r"([?&]t=)[^&\s\"]*", r"\1***", text)
+
+
+class AccessLogger(AbstractAccessLogger):
+    """aiohttp's access log, without the token and without the media firehose."""
+
+    def log(self, request: web.BaseRequest, response: web.StreamResponse, time: float) -> None:
+        path = request.path
+        if request.method == "GET" and (path.startswith("/media/") or path.endswith(".ts") or path == "/ping"):
+            return
+        self.logger.info('%s "%s %s" %s %s %.2fs', request.remote, request.method, redact(request.path_qs),
+                         response.status, response.body_length, time)
+
+
 @web.middleware
 async def remember_token(request: web.Request, handler):
     response = await handler(request)
@@ -1386,6 +1415,144 @@ def make_app(rec: Recorder) -> web.Application:
                 await asyncio.sleep(PTZ_STEP_S)
         return web.json_response({"dir": direction, "steps": steps})
 
+    def camera_of(request: web.Request) -> int:
+        """The numeric camera id of /cam/{device_id}/..., or 404."""
+        device_id = request.match_info["device_id"]
+        if device_id == COMBINED:
+            raise web.HTTPNotFound(text="combined is not a camera")
+        try:
+            device_id = int(device_id)
+        except ValueError:
+            raise web.HTTPNotFound(text="unknown camera")
+        if device_id not in rec.cameras:
+            raise web.HTTPNotFound(text="unknown camera")
+        return device_id
+
+    def session_now():
+        session = rec.link.session
+        if not rec.link.healthy or session is None:
+            raise web.HTTPServiceUnavailable(text="cloud session not up")
+        return session
+
+    # ---- thing model (raw) ------------------------------------------------
+    @routes.get("/cam/{device_id}/model")
+    async def model_read(request: web.Request) -> web.Response:
+        """The camera's thing model as the IoTVideo server holds it
+        (?path= a leaf, empty for all), plus the reports the camera pushed."""
+        rec.guarded(request)
+        device_id = camera_of(request)
+        session = session_now()
+        path = request.query.get("path", "")
+        try:
+            text = await session.model(device_id, path)
+        except IotError as e:
+            raise web.HTTPServiceUnavailable(text=str(e))
+        try:
+            model = json.loads(text) if text else None
+        except ValueError:
+            model = text
+        reports = {k: {"json": v, "at": t} for k, (v, t) in session.model_reports.get(device_id, {}).items()}
+        return web.json_response({"path": path, "model": model, "reports": reports})
+
+    # ---- light / siren / night vision ------------------------------------
+    @routes.get("/cam/{device_id}/controls")
+    async def controls(request: web.Request) -> web.Response:
+        """Current light / siren / night-vision state (null = unknown)."""
+        rec.guarded(request)
+        device_id = camera_of(request)
+        session = session_now()
+        state = await read_controls(session, device_id)
+        return web.json_response(state)
+
+    async def read_controls(session, device_id: int) -> dict:
+        out = {"light": None, "siren": None, "night": None, "night_modes": list(NIGHT_MODES), "ptz": True}
+        try:
+            model = json.loads(await session.model(device_id, "") or "{}")
+        except (IotError, ValueError):
+            model = {}
+        action, writable = model.get("Action", {}), model.get("ProWritable", {})
+        light = action.get("whiteLightCtrl", {}).get("stVal")
+        if light is not None:
+            out["light"] = bool(light)
+        mode = writable.get("nightViewModeV2", {}).get("setVal", {}).get("enable")
+        out["night"] = NIGHT_BY_VALUE.get(mode)
+        # the server's copy of an Action is not updated when the camera acts;
+        # the camera's own notice on the live call (or our last command) is newer
+        known = rec.controls.setdefault(device_id, {})
+        call = rec.call_for(device_id)
+        notice = call.notices.get(NOTICE_LIGHT) if call else None
+        if notice and "whiteLightStatus" in notice[0].get("data", {}):
+            known["light"] = (bool(notice[0]["data"]["whiteLightStatus"]), notice[1])
+        for key in ("light", "siren"):
+            if key in known:
+                out[key] = known[key][0]
+        if out["siren"] is None:
+            out["siren"] = False if device_id not in rec.siren_stops else True
+        return out
+
+    async def act(device_id: int, path: str, value: str) -> None:
+        session = session_now()
+        try:
+            body = await session.set_model(device_id, path, value)
+        except IotError as e:
+            raise web.HTTPServiceUnavailable(text=str(e))
+        code = iot.model_set_error(body)
+        if code:
+            raise web.HTTPServiceUnavailable(text=f"camera refused (code {code})")
+
+    def flag(request: web.Request) -> bool:
+        on = request.query.get("on", "")
+        if on not in ("0", "1"):
+            raise web.HTTPBadRequest(text="on must be 1 or 0")
+        return on == "1"
+
+    @routes.post("/cam/{device_id}/light")
+    async def light(request: web.Request) -> web.Response:
+        """?on=1|0: the camera's white light (thing-model Action.whiteLightCtrl)."""
+        rec.guarded(request)
+        device_id = camera_of(request)
+        on = flag(request)
+        await act(device_id, "Action.whiteLightCtrl", json.dumps({"stVal": int(on)}))
+        rec.controls.setdefault(device_id, {})["light"] = (on, time.time())
+        return web.json_response({"light": on})
+
+    @routes.post("/cam/{device_id}/siren")
+    async def siren(request: web.Request) -> web.Response:
+        """?on=1|0: the deterrent siren (Action.expelCtrl). On stops by itself
+        after SIREN_MAX_S as a safety net."""
+        rec.guarded(request)
+        device_id = camera_of(request)
+        on = flag(request)
+        old = rec.siren_stops.pop(device_id, None)
+        if old:
+            old.cancel()
+        await act(device_id, "Action.expelCtrl", json.dumps({"stVal": int(on)}))
+        rec.controls.setdefault(device_id, {})["siren"] = (on, time.time())
+        if on:
+            async def stop_later() -> None:
+                await asyncio.sleep(SIREN_MAX_S)
+                try:
+                    await rec.link.session.set_model(device_id, "Action.expelCtrl", '{"stVal":0}')
+                    log(f"{device_id}: siren stopped after {SIREN_MAX_S:g}s")
+                except Exception as e:
+                    log(f"{device_id}: siren auto-stop failed: {e}")
+                rec.controls.setdefault(device_id, {})["siren"] = (False, time.time())
+                rec.siren_stops.pop(device_id, None)
+            rec.siren_stops[device_id] = asyncio.create_task(stop_later())
+        return web.json_response({"siren": on, "auto_off_s": SIREN_MAX_S if on else None})
+
+    @routes.post("/cam/{device_id}/night")
+    async def night(request: web.Request) -> web.Response:
+        """?mode=<one of NIGHT_MODES>: ProWritable.nightViewModeV2."""
+        rec.guarded(request)
+        device_id = camera_of(request)
+        mode = request.query.get("mode", "")
+        if mode not in NIGHT_MODES:
+            raise web.HTTPBadRequest(text="mode must be one of " + ", ".join(NIGHT_MODES))
+        await act(device_id, "ProWritable.nightViewModeV2",
+                  json.dumps({"setVal": {"enable": NIGHT_MODES[mode], "resv": 0}}, separators=(",", ":")))
+        return web.json_response({"night": mode})
+
     @routes.get("/archive/api/at")
     async def api_at(request: web.Request) -> web.Response:
         """Resolve a moment to the segment that contains it.
@@ -1442,7 +1609,7 @@ async def main() -> None:
     # talk about records (control, user data) next to our own prints
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "WARNING"),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s", datefmt="%H:%M:%S")
-    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+    logging.getLogger("aiohttp.access").setLevel(logging.INFO)  # redacted, see AccessLogger
     for root in (ARCHIVE, STAGE, CACHE, LIVE_ROOT):
         root.mkdir(parents=True, exist_ok=True)
     rec = Recorder()
@@ -1461,7 +1628,7 @@ async def main() -> None:
     for cam in rec.cameras.values():
         await rec.start_camera(cam)
 
-    runner = web.AppRunner(make_app(rec))
+    runner = web.AppRunner(make_app(rec), access_log_class=AccessLogger)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     log(f"listening on {PORT}")
