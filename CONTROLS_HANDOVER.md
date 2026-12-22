@@ -81,6 +81,7 @@ in `git stash` ("prev session: unverified v2 user-data PTZ").
 
 ## 4. Talk-back
 
-Nothing found on the wire. The SDK error table has
+Now implemented: see `TALK_HANDOVER.md` (session accepted, audibility
+unconfirmed). Original note: nothing found on the wire. The SDK error table has
 `IVTermErr_msg_user_cmd_option_mismatch` ("talk already on") in the user-cmd
 range, which suggests talk start/stop is also a user-data command.
