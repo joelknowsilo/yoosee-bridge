@@ -7,7 +7,7 @@ import struct
 import time
 from collections.abc import AsyncIterator
 
-from . import iot, iot_media, iot_playback, kcp, userdata
+from . import iot, iot_media, iot_playback, kcp, talk, userdata
 from .av import AudioUnit, VideoUnit
 from .crypto import RC5
 from .iot_session import IotError, IotSession
@@ -75,6 +75,8 @@ class IotCall:
         # the camera's JSON notices on the user-data channel, newest per "type"
         self.notices: dict[int, tuple[dict, float]] = {}
         self.notice_event = asyncio.Event()
+        # sync callbacks for every decrypted TLV_USER body (talk-back answers)
+        self.user_data_hooks: list = []
 
     async def open(self) -> None:
         self._session.calls[self.link_id] = self
@@ -179,6 +181,13 @@ class IotCall:
         """
         option = iot_media.PTZ_OPTIONS[direction.lower()]
         self._data.send(iot_media.build_ptz_record(option, self._key, os.urandom(1)[0] & 0x0F))
+
+    def talk_session(self, user_channel: str = "control", **kw) -> "talk.TalkSession":
+        """Talk-back on this live call: AV records on the data KCP, the talk
+        command on the control KCP (the SDK's choice; "data" is the fallback
+        PTZ proved the camera reads), both encrypted with the call's key."""
+        send_user = self._data.send if user_channel == "data" else self._control.send
+        return talk.TalkSession(self._data.send, send_user, self._key, max_body=self._data.mss - 4, **kw)
 
     def send_user(self, block: bytes) -> None:
         """Send one user-data block (see userdata.build) to the camera."""
@@ -323,6 +332,11 @@ class IotCall:
             self._records += 1
             if kind == iot_media.TLV_USER:
                 self._on_user_data(body)
+                for hook in self.user_data_hooks:
+                    try:
+                        hook(body)
+                    except Exception:
+                        _LOGGER.exception("user data hook")
             elif kind == iot_media.TLV_CONTROL:
                 _LOGGER.debug("control record, %d bytes, %s", len(body), body[:32].hex())
             elif self._records <= LOGGED_RECORDS:

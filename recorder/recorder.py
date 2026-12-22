@@ -37,6 +37,7 @@ from yoosee_cloud.gwell.av import AudioUnit
 from yoosee_cloud.gwell.fmp4 import split_nals
 from yoosee_cloud.gwell import iot_call as _iot_call
 from yoosee_cloud.gwell import iot, iot_media
+from yoosee_cloud.gwell import talk as _talk
 from yoosee_cloud.gwell.iot_call import IotCall
 from yoosee_cloud.gwell.iot_session import IotError
 
@@ -131,6 +132,13 @@ SIREN_MAX_S = min(float(os.environ.get("SIREN_MAX_S", "30")), 30.0)
 NIGHT_MODES = {"ir": 0, "color": 1, "smart": 2}
 NIGHT_BY_VALUE = {v: k for k, v in NIGHT_MODES.items()}
 NOTICE_LIGHT = 12   # camera notice {"type":12,"data":{"whiteLightStatus":0|1}}
+# talk-back (TALK_HANDOVER.md): browser PCM s16le mono 16 kHz -> camera speaker
+TALK_IDLE_S = float(os.environ.get("TALK_IDLE_S", "5"))
+TALK_CODEC = os.environ.get("TALK_CODEC", "aac")            # aac | aac8 | g711a | amr
+TALK_USER_CHANNEL = os.environ.get("TALK_USER_CHANNEL", "control")  # control | data (talk on/off command)
+TALK_GAIN_DB = min(float(os.environ.get("TALK_GAIN_DB", "0")), 6.0)
+TALK_MAX_CHUNK = 2 * 2 * _talk.INPUT_RATE                    # 2 s of s16le mono 16 kHz
+TALK_READY = os.environ.get("TALK_READY", "0") == "1"       # /controls "talk": verified on these cameras
 SEGMENT_IDLE_S = 3.0  # a staging file this old is complete
 TOKEN = os.environ.get("BRIDGE_TOKEN", "")
 PORT = int(os.environ.get("PORT", "47184"))
@@ -1465,7 +1473,9 @@ def make_app(rec: Recorder) -> web.Application:
         return web.json_response(state)
 
     async def read_controls(session, device_id: int) -> dict:
-        out = {"light": None, "siren": None, "night": None, "night_modes": list(NIGHT_MODES), "ptz": True}
+        out = {"light": None, "siren": None, "night": None, "night_modes": list(NIGHT_MODES),
+               # PTZ moves nothing on these cameras (CONTROLS_HANDOVER.md §3); talk see TALK_HANDOVER.md
+               "ptz": False, "talk": TALK_READY}
         try:
             model = json.loads(await session.model(device_id, "") or "{}")
         except (IotError, ValueError):
@@ -1552,6 +1562,86 @@ def make_app(rec: Recorder) -> web.Application:
         await act(device_id, "ProWritable.nightViewModeV2",
                   json.dumps({"setVal": {"enable": NIGHT_MODES[mode], "resv": 0}}, separators=(",", ":")))
         return web.json_response({"night": mode})
+
+    # ---- talk-back --------------------------------------------------------
+    talks = _talk.TalkManager(idle_s=TALK_IDLE_S)
+
+    async def talk_ctx(app):
+        reaper = asyncio.create_task(talks.run(rec.call_for))
+        yield
+        reaper.cancel()
+        await talks.close()
+    app.cleanup_ctx.append(talk_ctx)
+
+    def talk_factory(codec, user_channel):
+        def make(call):
+            if not getattr(call, "_talk_hooked", False):
+                call.user_data_hooks.append(lambda body, c=call: talks.on_user_data(c, body))
+                call._talk_hooked = True
+            return call.talk_session(user_channel=user_channel, codec=codec, ffmpeg=FFMPEG, gain_db=TALK_GAIN_DB)
+        return make
+
+    @routes.post("/cam/{device_id}/talk/start")
+    async def talk_start(request: web.Request) -> web.Response:
+        """Open a talk session: one talker per camera (409 while another is
+        active), auto-stopped after TALK_IDLE_S without a chunk.
+        ?codec= / ?user= override TALK_CODEC / TALK_USER_CHANNEL (testing)."""
+        rec.guarded(request)
+        cam = camera_of(request)
+        codec_name = request.query.get("codec", TALK_CODEC)
+        user_channel = request.query.get("user", TALK_USER_CHANNEL)
+        if codec_name not in _talk.CODECS or user_channel not in ("control", "data"):
+            raise web.HTTPBadRequest(text="codec must be one of " + ", ".join(_talk.CODECS) + "; user control|data")
+        codec = _talk.CODECS[codec_name]
+        call = rec.call_for(cam)
+        if not call:
+            raise web.HTTPServiceUnavailable(text="camera not connected")
+        try:
+            sid = await talks.start(cam, call, talk_factory(codec, user_channel))
+        except _talk.TalkBusy:
+            raise web.HTTPConflict(text="someone else is talking")
+        except RuntimeError as e:
+            raise web.HTTPInternalServerError(text=str(e))
+        log(f"{cam}: talk start ({codec.name} {codec.sample_rate} Hz, command on {user_channel}, "
+            f"gain {TALK_GAIN_DB:g} dB)")
+        return web.json_response({"session": sid, "codec": codec.name, "rate": _talk.INPUT_RATE,
+                                  "idle_s": TALK_IDLE_S, "max_chunk": TALK_MAX_CHUNK},
+                                 headers={"Cache-Control": "no-store"})
+
+    @routes.post("/cam/{device_id}/talk/chunk")
+    async def talk_chunk(request: web.Request) -> web.Response:
+        """?s=<session>, body: raw PCM s16le mono 16 kHz, even length, <= 2 s."""
+        rec.guarded(request)
+        cam = camera_of(request)
+        if (request.content_length or 0) > TALK_MAX_CHUNK:
+            raise web.HTTPRequestEntityTooLarge(max_size=TALK_MAX_CHUNK, actual_size=request.content_length)
+        pcm = await request.read()
+        if len(pcm) > TALK_MAX_CHUNK:
+            raise web.HTTPRequestEntityTooLarge(max_size=TALK_MAX_CHUNK, actual_size=len(pcm))
+        if len(pcm) % 2:
+            raise web.HTTPBadRequest(text="PCM must be s16le (even length)")
+        call = rec.call_for(cam)
+        try:
+            stats = await talks.chunk(cam, request.query.get("s", ""), pcm, call=call)
+        except _talk.TalkGone:
+            if not call:
+                raise web.HTTPServiceUnavailable(text="camera not connected")
+            raise web.HTTPNotFound(text="talk session ended")
+        except RuntimeError as e:          # the encoder died
+            raise web.HTTPInternalServerError(text=str(e))
+        return web.json_response(stats.as_dict(), headers={"Cache-Control": "no-store"})
+
+    @routes.post("/cam/{device_id}/talk/stop")
+    async def talk_stop(request: web.Request) -> web.Response:
+        """?s=<session>: flush what is queued, then tell the camera to stop."""
+        rec.guarded(request)
+        cam = camera_of(request)
+        try:
+            stats = await talks.stop(cam, request.query.get("s", ""))
+        except _talk.TalkGone:
+            raise web.HTTPNotFound(text="talk session ended")
+        log(f"{cam}: talk stop {stats.as_dict()}")
+        return web.json_response(stats.as_dict(), headers={"Cache-Control": "no-store"})
 
     @routes.get("/archive/api/at")
     async def api_at(request: web.Request) -> web.Response:

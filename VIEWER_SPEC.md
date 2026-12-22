@@ -197,7 +197,7 @@ IoTVideo cloud session the recorder holds, so they work without a live player.
 
 ```
 GET  /cam/{id}/controls
-     -> {"light":false,"siren":false,"night":"ir","night_modes":["ir","color","smart"],"ptz":true}
+     -> {"light":false,"siren":false,"night":"ir","night_modes":["ir","color","smart"],"ptz":false,"talk":false}
 POST /cam/{id}/light?on=1|0      -> {"light":true}
 POST /cam/{id}/siren?on=1|0      -> {"siren":true,"auto_off_s":30}
 POST /cam/{id}/night?mode=ir|color|smart -> {"night":"ir"}
@@ -214,7 +214,48 @@ GET  /cam/{id}/model[?path=Action.whiteLightCtrl]   (raw thing model, for debugg
   scene. Treat as unverified.
 - Errors: `400` bad `on`/`mode`, `401` token, `404` unknown camera,
   `503` cloud session down or the camera refused (body says the code).
-- `ptz` is always `true` for now — the pad itself is not working, see §2b.
+- `ptz` and `talk` say whether to show the arrow pad and the mic button.
+  `ptz` is `false`: moving the camera is verified **not** working, see §2b.
+  `talk` is `false` until talk-back is confirmed audible (§2d). Read both
+  from `/controls`; do not hard-code them.
+
+## 2d. Talk-back (speak through the camera speaker)
+
+Same token, numeric camera id only (`combined` -> 404). Rides the live call
+the recorder already holds; one talker per camera.
+
+```
+POST /cam/{id}/talk/start
+     -> {"session":"<id>","codec":"aac","rate":16000,"idle_s":5,"max_chunk":64000}
+POST /cam/{id}/talk/chunk?s=<session>     body: raw PCM s16le, mono, 16000 Hz
+     -> {"frames_in":..,"frames_sent":..,"frames_dropped":0,"underruns":0,"talkers":1,...}
+POST /cam/{id}/talk/stop?s=<session>
+     -> same stats
+```
+
+> **Status 2026-12-22: unverified.** The camera accepts the talk session (it
+> reports one talker) and takes every audio frame without loss, but no tone
+> was measurable through the camera's own microphone in a quiet test, so
+> nobody knows yet whether the speaker plays. `/controls` says `"talk":false`
+> until it is confirmed on site; hide the mic button while it is false.
+
+- Capture with Web Audio, downmix to mono, resample to **16 kHz**, convert
+  to **s16le** (little-endian int16). Send chunks of **0.25–0.5 s** (8000–
+  16000 bytes): smaller adds request overhead, larger adds latency. Each
+  chunk must be an even number of bytes and at most `max_chunk` (2 s).
+- Send chunks **in order, one at a time** (wait for the answer before the
+  next POST); the recorder paces audio out in real time with a 0.25 s lead
+  and drops the oldest audio if more than 4 s piles up. Expect about
+  0.5–1.5 s from mouth to speaker.
+- Push-to-talk: `start` on press, `stop` on release. Without a chunk for
+  `idle_s` (5 s) the session stops by itself, so a closed tab cannot leave
+  the speaker open. `stop` flushes what is queued (it can take up to ~3 s).
+- Errors: `409` someone else is talking on that camera (show "busy"),
+  `404` session unknown/ended/timed out (start a new one if still pressed),
+  `503` camera not connected, `413` chunk too big, `400` odd length,
+  `500` encoder failed.
+- There is no echo cancellation on our side: the camera microphone will
+  pick up the speaker, so mute the live player's audio while talking.
 
 ---
 
@@ -228,6 +269,8 @@ GET  /cam/{id}/model[?path=Action.whiteLightCtrl]   (raw thing model, for debugg
 | `404` on a `.ts` | segment already rotated out | re-fetch the playlist |
 | `503` on `ptz` | camera not connected | retry with backoff, say so on the pad |
 | `400` on `ptz` | bad `dir` | send one of the four exact names |
+| `409` on `talk/start` | another talker on that camera | show "busy", retry later |
+| `404` on `talk/chunk` | session ended (idle 5 s, stop, reconnect) | `talk/start` again if still pressed |
 
 ## 4. Layout notes
 
