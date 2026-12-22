@@ -22,26 +22,41 @@ Status codes: `200` ok · `400` bad `dir` · `401` token · `404` unknown camera
 
 ## 2. Protocol (how it was found, if you need it)
 
-The official app is a decompiled iOS SDK (`P2PCore`, Gwell/GW IPC). A swipe calls
-`fgSendUserData(USR_CMD_PTZ_CTL, USR_CMD_OPTION_PTZ_TURN_*)`. That builds the
-SDK's `sUsrDataBlockHeaderType` and ships it as an MTP `TYPE_AV` record on the
-media channel:
+The app calls `fgSendUserData(USR_CMD_PTZ_CTL, USR_CMD_OPTION_PTZ_TURN_*)`,
+which lays out the SDK's `sUsrDataBlockHeaderType` in a buffer and calls
+`fgP2PSendDataToCh(channel 0, &block, 28)`, retrying until the send buffer
+accepts it (found by disassembling `fgSendUserData` in the vendor's arm64
+`libAVCtrl.a`):
 
 ```
 FFFF8888  00  02  <channel=0>  <option>  20 zero-filled bytes
 │         │   │   │             └ 0 left, 1 right, 2 up, 3 down
 │         │   │   └ PTZ = 0
-│         │   └ PACKET_TYPE_USR_DATA
+│         │   └ PACKET_TYPE_USR_DATA (= 2)
 │         └ version
 └ magic (same as the AV user-data magic)
 ```
 
-Record header: type 4, encrypted flag with a 4-bit nonce, RC5 over the body.
-Implemented in `recorder/yoosee_cloud/gwell/mtp.py` (constants, `build_ptz`)
-and `iot_call.py` (`IotCall.ptz`), served by `recorder/recorder.py` `ptz`.
+Channel 0 of that send is the connection's **user-data** channel, so on the
+IoTVideo stream the block goes in a `TLV_USER` (= 2) record whose body is
+encrypted with the call's MTP key — like the existing `build_kick`, **not**
+the old Gwell `TYPE_AV` record with its own per-record key (the first attempt;
+it silently did nothing). Implemented as `iot_media.build_ptz_record` /
+`IotCall.ptz`, served by `recorder/recorder.py` `ptz`.
 
-Verified: 60 steps moved the Terrace view and returning the same count brought
-it back; 30–40 steps moved Reception; the stream kept running.
+Verified on Terrace: 100–150 steps traverse the view, and panning to the end
+stop makes consecutive frames collapse to the static PSNR (50.3 dB idle →
+44–48 dB while moving → 52 dB pinned at the limit), i.e. the motor really runs
+and clamps. Both cameras answer. The stream keeps running throughout.
+
+Measured: 25 steps barely registers (≈28–31 dB between steps is within night
+noise); **a press wants 100–150 steps** to be worth anything, or the UI should
+hold-to-repeat as the app does. One API step = one tiny motor step.
+
+Note the camera answers user data: right after connecting it sends two
+`TLV_USER` blocks on channel 9, `...3000...01` / `...3100...00`
+(`LOG_LEVEL=INFO` logs them). That is the hook to read camera state later; no
+PTZ position is reported today.
 
 ## 3. Watch out
 

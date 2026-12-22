@@ -10,6 +10,7 @@ from .iot_playback import MSG, Message, parse_msg
 from .mtp import (  # re-exported: the PTZ constants belong with this module
     CHANNEL_PTZ, PTZ_DOWN, PTZ_LEFT, PTZ_OPTIONS, PTZ_RIGHT, PTZ_UP,
     build_ptz, build_user_data, build_user_data_record, build_record,
+    parse_user_data, user_data_flag, USER_DATA_MAGIC,
 )
 
 
@@ -96,6 +97,13 @@ def build_control(stream_id: int, command: int, conn_type: int, param: bytes) ->
 
 def build_kick(key: RC5) -> bytes:
     return struct.pack("<BBH", TLV_AV, 2, 32) + key.encrypt_ecb(bytes(28))
+
+
+def build_ptz_record(option: int, key: RC5, nonce: int) -> bytes:
+    """A user-data block as this protocol frames it: a TLV_USER record whose
+    body is encrypted with the call's MTP key, the same way build_kick does."""
+    body = key.encrypt_ecb(build_ptz(option))
+    return struct.pack("<BBH", TLV_USER, user_data_flag(nonce), 4 + len(body)) + body
 
 
 class RecordReader:

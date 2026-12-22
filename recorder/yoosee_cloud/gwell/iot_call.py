@@ -167,14 +167,15 @@ class IotCall:
     def ptz(self, direction: str) -> None:
         """Nudge the camera's pan/tilt one step.
 
-        Rides the media channel of the live call we already hold, exactly as the
-        app does after a swipe: a user-data block (PTZ channel, direction
-        option) in a TYPE_AV record, encrypted with the call's MTP key. Nothing
-        is acknowledged, so this returns as soon as the record is queued.
+        From the vendor SDK's fgSendUserData (disassembled): it lays out
+        sUsrDataBlockHeaderType with bCommandType = USR_CMD_PTZ_CTL and calls
+        fgP2PSendDataToCh(channel 0, &block, 28). That channel is the user-data
+        channel, so here the block goes out as a TLV_USER record (PACKET_TYPE_
+        USR_DATA = 2), body encrypted with the call key, like build_kick.
+        Nothing is acknowledged; one option is one motor step.
         """
         option = iot_media.PTZ_OPTIONS[direction.lower()]
-        nonce = os.urandom(1)[0] & 0x0F
-        self._data.send(iot_media.build_user_data_record(iot_media.build_ptz(option), nonce))
+        self._data.send(iot_media.build_ptz_record(option, self._key, os.urandom(1)[0] & 0x0F))
 
     async def close(self) -> None:
         _LOGGER.debug("call ended while %s: %d packets, control acked %d, camera start %s, %d bytes, stream v%d, %d skipped",
@@ -285,11 +286,24 @@ class IotCall:
         except (ValueError, struct.error) as e:
             self.fail(IotError(f"unreadable data from the camera ({e})"))
 
+    @staticmethod
+    def _show_user_data(body: bytes) -> str:
+        if len(body) < 8 or body[:4] != iot_media.USER_DATA_MAGIC:
+            return body[:48].hex()
+        return f"type {body[5]}, channel {body[6]}, option {body[7]}, data {body[8:].hex()}"
+
     def _on_records(self, records: list[tuple[int, bytes]]) -> None:
         for kind, body in records:
             self._records += 1
-            if self._records <= LOGGED_RECORDS or kind != iot_media.TLV_AV:
-                _LOGGER.debug("record type %d, %d bytes, %s", kind, len(body), (body[:32] if kind == iot_media.TLV_AV else body).hex())
+            if kind == iot_media.TLV_USER:
+                # user data from the camera. Its blocks are shorter (17 bytes)
+                # than the 28 the app sends, so read the header by hand: the
+                # camera currently speaks channel 9 only, at connect time.
+                _LOGGER.info("user data, %d bytes, %s", len(body), self._show_user_data(body))
+            elif kind == iot_media.TLV_CONTROL:
+                _LOGGER.debug("control record, %d bytes, %s", len(body), body[:32].hex())
+            elif self._records <= LOGGED_RECORDS:
+                _LOGGER.debug("record type %d, %d bytes, %s", kind, len(body), body[:32].hex())
             if kind == iot_media.TLV_AV:
                 self._av.put_nowait(body)
             elif kind == iot_media.TLV_CONTROL:

@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import os
 import shutil
 import signal
@@ -1437,6 +1438,11 @@ def make_app(rec: Recorder) -> web.Application:
 async def main() -> None:
     if not os.environ.get("YOSEE_EMAIL") or not os.environ.get("YOSEE_PASSWORD"):
         raise SystemExit("YOSEE_EMAIL / YOSEE_PASSWORD required")
+    # the protocol layer logs through logging; LOG_LEVEL=INFO surfaces its
+    # talk about records (control, user data) next to our own prints
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "WARNING"),
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s", datefmt="%H:%M:%S")
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
     for root in (ARCHIVE, STAGE, CACHE, LIVE_ROOT):
         root.mkdir(parents=True, exist_ok=True)
     rec = Recorder()

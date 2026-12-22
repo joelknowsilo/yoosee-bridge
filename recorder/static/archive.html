@@ -216,32 +216,41 @@ dayEl.onchange = loadHours;
 // itself (PTZ_STEP_S); the camera has no stop, no speed and no position, so a
 // press is a fixed-size nudge and the picture shows the result. The pad drives
 // the camera live, not the archive moment on screen.
-const padEl = $("pad"), padMsg = $("padmsg"), PTZ_DIRS = {};
-let hold = null, ptzBusy = false;
+const padEl = $("pad"), padMsg = $("padmsg"), PTZ_STEPS = 30;
+let held = null, ptzBusy = false;
 
 function padShow() {
   const cams = JSON.parse(camEl.dataset.cams || "[]");
   padEl.hidden = !cams.includes(camEl.value);
   padMsg.textContent = "";
 }
-function ptz(direction) {
+// One request per press (30 steps, paced server side), then another as soon
+// as it returns while the button is still held. A single step is invisible.
+async function ptz(direction) {
   if (ptzBusy) return;
   ptzBusy = true;
-  fetch(q(`/cam/${encodeURIComponent(camEl.value)}/ptz?dir=${direction}&steps=1`), { method: "POST" })
-    .then(r => { if (!r.ok) throw new Error(r.status === 503 ? "camera offline" : "PTZ failed"); padMsg.textContent = ""; })
-    .catch(e => { padMsg.textContent = e.message; })
-    .finally(() => { ptzBusy = false; });
+  try {
+    const r = await fetch(q(`/cam/${encodeURIComponent(camEl.value)}/ptz?dir=${direction}&steps=${PTZ_STEPS}`),
+                          { method: "POST" });
+    if (!r.ok) throw new Error(r.status === 503 ? "camera offline" : r.status === 404 ? "no motor" : "PTZ failed");
+    padMsg.textContent = "";
+  } catch (e) {
+    padMsg.textContent = e.message;
+    held = null;
+  } finally {
+    ptzBusy = false;
+  }
+  if (held === direction) ptz(direction);
 }
 for (const b of padEl.querySelectorAll("button[data-dir]")) {
   const d = b.dataset.dir;
   b.addEventListener("pointerdown", e => {
     e.preventDefault();
     b.setPointerCapture(e.pointerId);
-    if (hold) clearInterval(hold);
+    held = d;
     ptz(d);
-    hold = setInterval(() => ptz(d), 380);
   });
-  for (const ev of ["pointerup", "pointercancel"]) b.addEventListener(ev, () => { clearInterval(hold); hold = null; });
+  for (const ev of ["pointerup", "pointercancel"]) b.addEventListener(ev, () => { if (held === d) held = null; });
 }
 camEl.addEventListener("change", padShow);
 

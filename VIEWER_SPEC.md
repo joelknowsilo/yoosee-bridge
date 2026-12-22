@@ -162,16 +162,18 @@ POST /cam/{id}/ptz?dir=left|right|up|down&steps=1..30
      -> {"dir":"left","steps":1}
 ```
 
-One step is one small nudge. There is no stop, no speed and no absolute
-position (the firmware only offers four directions), so a held button must
-repeat requests rather than send a continuous move.
+One step is one tiny motor step — a single step is barely visible. `steps` is
+capped at 30 per request and the recorder paces them itself at `PTZ_STEP_S`
+(0.35 s), answering only after the last one, so a request already covers a
+short hold. There is no stop, no speed and no absolute position (the firmware
+only offers four directions); let go and it simply stops at the last step.
 
-- **Hold to pan:** on pointerdown send `steps=1`, then repeat every ~0.4 s
-  while held; stop on pointerup/cancel. Do not send more than one request at a
-  time — `fetch` a new one only when the previous returned (~20-60 ms).
-  Alternatively send `steps=8` for a bigger jump per click; the recorder paces
-  those itself at `PTZ_STEP_S` (0.35 s) and the response only arrives after the
-  last one, so keep the button disabled meanwhile.
+- **One request per press, repeat while held:** on pointerdown POST
+  `steps=30`, then, when it returns (~10 s for 30), POST it again if still
+  held; stop on pointerup/cancel. Keep the button disabled while a request is
+  open. A single click should still be worth something visible, which is why
+  30 not 1 — measured, ~100–150 steps traverse the whole view.
+  Shorter seeks (a nudge of 8–10) are fine too, but then expect many presses.
 - Direction is in **camera** frame after the mount: the app's swipe up tilts
   down (it inverts); test on the real view and label accordingly. Our page uses
   arrows, so `up`/`down` follow the picture, i.e. pressing ▲ tilts the view up.
